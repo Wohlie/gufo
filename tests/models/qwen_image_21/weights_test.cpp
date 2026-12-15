@@ -8,6 +8,8 @@
 #include <cstring>
 #include <fstream>
 #include <iostream>
+#include <limits>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -143,6 +145,7 @@ void FilesAndGroups(const Fixture& fixture) {
   assert(group[0].second->file != group[1].second->file);
   for (const auto& [name, weight] : weights.Group("")) {
     assert(weight == &weights.Get(name));
+    assert(weight->convrot_scales == nullptr);
     const auto& file = weights.Files()[weight->file];
     assert(weight->offset % 4096 == 37);
     assert(weight->data ==
@@ -158,6 +161,81 @@ void FilesAndGroups(const Fixture& fixture) {
     assert(std::memcmp(bytes.data(), weight->data, bytes.size()) == 0);
     std::filesystem::remove(file.source_path);
     std::filesystem::rename(old, file.source_path);
+  }
+}
+
+void RejectMalformedComfy() {
+  Fixture fixture;
+  Write(
+      fixture.root / "model_index.json",
+      R"({"_class_name":"QwenImage21Pipeline","gufo_weights":"comfy_convrot"})");
+  const auto path = fixture.root / "text_encoder/model.safetensors";
+  // A sparse file: inspect only headers, quant metadata and row scales.
+  auto reject = [&](std::string target, int cols, int group, float last_scale,
+                    std::string_view expected) {
+    constexpr int rows = 151936;
+    const auto metadata =
+        R"({"format":"int8_tensorwise","convrot":true,"convrot_groupsize":)" +
+        std::to_string(group) + "}";
+    const auto count = std::to_string(metadata.size());
+    const auto end = metadata.size() + rows * sizeof(float);
+    const auto header =
+        "{\"" + target + R"(.comfy_quant":{"dtype":"U8","shape":[)" + count +
+        "],\"data_offsets\":[0," + count + "]},\"" + target +
+        R"(.weight_scale":{"dtype":"F32","shape":[151936,1],"data_offsets":[)" +
+        count + "," + std::to_string(end) + "]},\"" + target +
+        R"(.weight":{"dtype":"I8","shape":[151936,)" + std::to_string(cols) +
+        "],\"data_offsets\":[" + std::to_string(end) + "," +
+        std::to_string(end + rows * cols) + "]}}";
+    std::ofstream out(path, std::ios::binary);
+    const std::uint64_t size = header.size();
+    out.write(reinterpret_cast<const char*>(&size), sizeof(size));
+    out << header << metadata;
+    std::vector<float> scales(rows, 1);
+    scales.back() = last_scale;
+    out.write(reinterpret_cast<const char*>(scales.data()),
+              rows * sizeof(float));
+    out.close();
+    std::filesystem::resize_file(path, 8 + size + end + rows * cols);
+    try {
+      const Weights weights(fixture.root);
+      assert(false);
+    } catch (const std::runtime_error& error) {
+      assert(std::string_view(error.what()).find(expected) !=
+             std::string_view::npos);
+    }
+  };
+  reject("model.embed_tokens", 4096, 128, 1, "convrot_groupsize");
+  reject("model.embed_tokens", 4095, 256, 1, "shape");
+  reject("model.embed_tokens", 4096, 256, 0, "weight_scale");
+  reject("model.embed_tokens", 4096, 256,
+         std::numeric_limits<float>::quiet_NaN(), "weight_scale");
+  reject("model.visual.pos_embed", 4096, 256, 1, "missing");
+}
+
+void RealComfy(const std::filesystem::path& root) {
+  const Weights weights(root);
+  assert(weights.Files().size() == 3 && !weights.Sampling().IsTurbo());
+  const auto& embed =
+      weights.Get("text_encoder.model.language_model.embed_tokens.weight");
+  assert(embed.convrot_scales && embed.bytes == 151936ULL * 4096);
+  assert(weights.Get("text_encoder.lm_head.weight").convrot_scales);
+  assert(weights.Get("text_encoder.model.visual.patch_embed.proj.weight").bf16);
+  const auto& conv =
+      weights.Get("vae.decoder.up_blocks.2.resnets.0.conv1.weight");
+  assert(conv.bf16 && conv.shape == std::vector<int>({576, 1152, 3, 3}));
+  for (int i = 0; i < 32; ++i) {
+    const auto p =
+        "transformer.transformer_blocks." + std::to_string(i) + ".img_mlp.";
+    const auto& gate = weights.Get(p + "gate_layer.weight");
+    const auto& up = weights.Get(p + "proj.weight");
+    assert(gate.shape == std::vector<int>({12288, 4096}) &&
+           gate.shape == up.shape);
+    assert(gate.bytes == 12288ULL * 4096 && up.bytes == gate.bytes);
+    assert(gate.file == up.file && up.offset == gate.offset + gate.bytes);
+    assert(up.data == static_cast<const char*>(gate.data) + gate.bytes);
+    const auto* scales = static_cast<const char*>(gate.convrot_scales);
+    assert(scales && up.convrot_scales == scales + 12288 * sizeof(float));
   }
 }
 
@@ -209,7 +287,10 @@ void Upload(Fixture& fixture) {
 #endif
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+  RejectMalformedComfy();
+  if (argc == 2)
+    RealComfy(argv[1]);
   Fixture fixture;
   FilesAndGroups(fixture);
 #ifdef GUFO_TEST_WEIGHT_UPLOAD

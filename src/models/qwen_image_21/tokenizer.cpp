@@ -9,6 +9,7 @@
 #include <stdexcept>
 #include <string_view>
 
+#include "gufo/ext/sha256.hpp"
 #include "gufo/tokenizer_json.h"
 
 namespace gufo::models::qwen_image_21 {
@@ -54,9 +55,16 @@ std::string ReadTokenizerFile(const std::filesystem::path& path) {
 
 }  // namespace
 
-Tokenizer::Tokenizer(const std::filesystem::path& root) {
+Tokenizer::Tokenizer(const std::filesystem::path& root, bool comfy) {
   const std::string contents =
       ReadTokenizerFile(root / "processor/tokenizer.json");
+  if (comfy &&
+      (contents.size() != 11422654 ||
+       crypto::Sha256Hex(
+           {reinterpret_cast<const std::uint8_t*>(contents.data()),
+            contents.size()}) !=
+           "aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4"))
+    throw std::runtime_error("invalid Comfy processor/tokenizer.json");
   GufoTokenizerJson* raw = nullptr;
   std::string parse_err;
   if (gufo_tokenizer_json_parse(

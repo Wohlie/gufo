@@ -77,6 +77,10 @@ find_package(PkgConfig REQUIRED)
 pkg_check_modules(WEBP REQUIRED IMPORTED_TARGET libwebp)
 # Extension-only libraries come from each selected extension's manifest
 # `packages` (gufo_build_discovered_extensions).
+# Linux loads the NPU backend on demand; GPU-only builds can omit the module.
+# Windows links the backend into gufo and always needs the SDK.
+option(GUFO_BUILD_XRT_MODULE "Build the Linux XRT backend for NPU execution" ON)
+if(WIN32 OR GUFO_BUILD_XRT_MODULE)
 # The NPU runtime only needs XRT's coreutil library. Import it directly:
 # XRT's package config validates every exported target, including optional
 # static OpenCL libraries that may not be installed. On Windows, use XRT from
@@ -127,6 +131,7 @@ if(NOT WIN32)
 endif()
 unset(_GUFO_XRT_PREFIXES)
 unset(_GUFO_XRT_CONFIG_PREFIX)
+endif()
 set(GUFO_FFMPEG_EXECUTABLE "ffmpeg" CACHE STRING
   "FFmpeg executable used for generated media")
 set(GUFO_FFPROBE_EXECUTABLE "ffprobe" CACHE STRING
@@ -1053,7 +1058,8 @@ function(gufo_qwen_image_21_register_tests)
       ${PROJECT_SOURCE_DIR}/tests/models/qwen_image_21/weights_test.cpp)
     target_compile_definitions(qwen_image_21_weight_upload_test PRIVATE
       GUFO_TEST_WEIGHT_UPLOAD=1)
-    target_link_libraries(qwen_image_21_weight_upload_test PRIVATE gufo_qwen_image_21 gufo_qwen_image_21_hip)
+    target_link_libraries(qwen_image_21_weight_upload_test PRIVATE gufo_qwen_image_21 gufo_qwen_image_21_hip
+      hip::host roc::hipblas)
     add_test(NAME qwen_image_21_weight_upload_test COMMAND qwen_image_21_weight_upload_test)
     set_tests_properties(qwen_image_21_weight_upload_test PROPERTIES
       LABELS "gpu;qwen-image" SKIP_RETURN_CODE 77)

@@ -5,6 +5,8 @@ Report wall time per complete image plus prompt, denoising and VAE time.
 Warm runs exclude model loading. HTTP timings use no profiler or correctness
 observer; GPU times come from a separate request-only profile.
 
+Separate local INT8 ConvRot Base + Lightning evaluation (640×928, four steps): [warm edit medians of 8.00, 9.92 and 11.85 seconds](../../design/2026-12-12-qwen21-convrot.md#five-projection-trials) for one, two and three synthetic references. Not a comparison against the BF16 figures below.
+
 Cold-file-cache control, 2026-09-21: metadata readiness **0.27 s**;
 first 256×256/two-step generation **8.83 s**, subsequent identical request
 **0.42 s**. First-request time includes loading active components.

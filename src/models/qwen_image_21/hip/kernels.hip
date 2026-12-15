@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstring>
+#include <gufo/ext/experimental/weight_upload.hpp>
 #include <limits>
 #include <mutex>
 #include <stdexcept>
@@ -13,14 +14,21 @@
 #include <tuple>
 #include <utility>
 
-#include <gufo/ext/experimental/weight_upload.hpp>
 #include "src/models/qwen_image_21/hip/bf16.hpp"
+#include "src/models/qwen_image_21/hip/convrot.hpp"
 #include "src/models/qwen_image_21/hip/runtime.hpp"
 
 namespace gufo::models::qwen_image_21::hip {
 namespace {
 
 using B = hip_bfloat16;
+
+__global__ void DifferentBits(const std::uint16_t* a, const std::uint16_t* b,
+                              std::size_t count, unsigned* different) {
+  const auto i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i < count && a[i] != b[i])
+    atomicExch(different, 1U);
+}
 
 __device__ float Round(float x) {
   return static_cast<float>(Bf16(x));
@@ -703,13 +711,14 @@ void Check(hipError_t status) {
 Matrix Matrix::Slice(int start, int count) const {
   if (packed || start < 0 || count < 0 || start > rows - count)
     throw std::logic_error("invalid Qwen-Image tensor slice");
-  return {owner, data + static_cast<std::size_t>(start) * cols, count, cols};
+  return {owner, data + static_cast<std::size_t>(start) * cols, count, cols,
+          false, nullptr, allocation_bytes};
 }
 
 Matrix Matrix::Reshape(int r, int c) const {
   if (packed || r <= 0 || c <= 0 || static_cast<std::size_t>(r) * c != size())
     throw std::logic_error("invalid Qwen-Image tensor reshape");
-  return {owner, data, r, c};
+  return {owner, data, r, c, false, nullptr, allocation_bytes};
 }
 
 struct Runtime::Pool {
@@ -738,7 +747,7 @@ struct Runtime::Pool {
     }
     (void)hipFree(p);
   }
-  std::shared_ptr<void> Allocate(std::size_t bytes,
+  std::shared_ptr<void> Allocate(std::size_t& bytes,
                                  const std::shared_ptr<Pool>& self) {
     void* p = nullptr;
     auto it = free.lower_bound(bytes);
@@ -787,6 +796,7 @@ Runtime::~Runtime() {
   device_weights_.clear();
   packed_source_ = {};
   packed_input_ = {};
+  branch_input_ = {};
   pool_.reset();
   if (blas_)
     (void)hipblasDestroy(blas_);
@@ -823,8 +833,12 @@ void Runtime::UploadMapped(void* device, const void* host, std::size_t bytes) {
 Matrix Runtime::Raw(std::size_t bytes) {
   if (!bytes || bytes > (32ULL << 30))
     throw std::length_error("Qwen-Image tensor exceeds memory limit");
-  auto owner = pool_->Allocate(bytes, pool_);
-  return {owner, static_cast<std::uint16_t*>(owner.get()), 1, 1};
+  Matrix m;
+  m.owner = pool_->Allocate(bytes, pool_);
+  m.data = static_cast<std::uint16_t*>(m.owner.get());
+  m.rows = m.cols = 1;
+  m.allocation_bytes = bytes;
+  return m;
 }
 
 Matrix Runtime::New(int rows, int cols) {
@@ -892,6 +906,8 @@ Matrix Runtime::Weight(std::string_view name) {
 
 Runtime::StagedWeight Runtime::Stage(const qwen_image_21::Weight& w) {
   const int rows = w.shape.empty() ? 1 : w.shape[0];
+  if (w.convrot_scales)
+    return {.m = ConvRotBuffer(rows, w.shape[1])};
   const auto count = w.bytes / (w.bf16 ? 2 : 4);
   if (count / rows > static_cast<std::size_t>(std::numeric_limits<int>::max()))
     throw std::runtime_error("Qwen-Image weight exceeds matrix dimensions");
@@ -933,7 +949,10 @@ bool Runtime::UploadGroup(std::string_view prefix) {
   for (const auto& [name, w] : weights_.Group(prefix)) {
     if (device_weights_.contains(name))
       continue;
-    const auto bytes = w->bf16 ? w->bytes : w->bytes + w->bytes / 2;
+    const auto bytes = w->convrot_scales
+                           ? w->bytes + w->shape[0] * sizeof(float)
+                       : w->bf16 ? w->bytes
+                                 : w->bytes + w->bytes / 2;
     // A tensor larger than the budget is uploaded alone.
     if (!staged.empty() &&
         bytes > kBatchBytes - std::min(staged_bytes, kBatchBytes))
@@ -953,29 +972,42 @@ Matrix Runtime::Store(std::string_view name, const qwen_image_21::Weight& w,
                       StagedWeight target) {
   Matrix m = std::move(target.m);
   const int rows = m.rows, cols = m.cols;
-  const auto count = static_cast<std::size_t>(rows) * cols;
-  if (target.raw.data) {
-    FloatToBf16<<<Blocks(count), 256, 0, stream_>>>(
-        reinterpret_cast<const float*>(target.raw.data), Ptr(m), count);
-    target.raw = {};
-  }
-  if (const auto lora = loras_.find(name); lora != loras_.end())
-    MergeLoras(m, lora->second);
-  const bool packed_convolution = w.shape.size() == 4 && w.shape[2] == 3 &&
-                                  w.shape[3] == 3 &&
-                                  Convolve3Shape(w.shape[1], rows);
-  if (packed_convolution ||
-      (w.shape.size() == 2 && DenseShape(rows, cols) &&
-       name.ends_with(".weight") &&
-       !weights_.Contains(std::string(name.substr(0, name.size() - 7)) +
-                          ".bias"))) {
-    auto packed = New(rows, cols);
-    PackDense16(m.data, packed.data, rows, cols, stream_);
-    packed.packed = true;
-    m = std::move(packed);
+  if (w.convrot_scales) {
+    if (!name.ends_with(".embed_tokens.weight")) {
+      auto packed = ConvRotBuffer(rows, cols);
+      PackConvRot(m.data, packed.data, rows, cols, stream_);
+      Check(hipGetLastError());
+      // The upload worker owns a different stream; do not let the staging
+      // block return to the pool until its last reader is done.
+      Synchronize();
+      m = std::move(packed);
+    }
+    UploadMapped(m.scales, w.convrot_scales, rows * sizeof(float));
+  } else {
+    const auto count = static_cast<std::size_t>(rows) * cols;
+    if (target.raw.data) {
+      FloatToBf16<<<Blocks(count), 256, 0, stream_>>>(
+          reinterpret_cast<const float*>(target.raw.data), Ptr(m), count);
+      target.raw = {};
+    }
+    if (const auto lora = loras_.find(name); lora != loras_.end())
+      MergeLoras(m, lora->second);
+    const bool packed_convolution = w.shape.size() == 4 && w.shape[2] == 3 &&
+                                    w.shape[3] == 3 &&
+                                    Convolve3Shape(w.shape[1], rows);
+    if (packed_convolution ||
+        (w.shape.size() == 2 && DenseShape(rows, cols) &&
+         name.ends_with(".weight") &&
+         !weights_.Contains(std::string(name.substr(0, name.size() - 7)) +
+                            ".bias"))) {
+      auto packed = New(rows, cols);
+      PackDense16(m.data, packed.data, rows, cols, stream_);
+      packed.packed = true;
+      m = std::move(packed);
+    }
   }
   Synchronize();
-  weight_bytes_ += count * 2;
+  weight_bytes_ += m.bytes();
   device_weights_.emplace(std::string(name), m);
   return m;
 }
@@ -1014,8 +1046,8 @@ void Runtime::MergeLoras(Matrix& weight, std::span<const LoraTerm> terms) {
     }
     const auto up = upload(patch.up, first * patch.rank,
                            static_cast<std::size_t>(patch.rows) * patch.rank);
-    const auto down = upload(
-        patch.down, 0, static_cast<std::size_t>(patch.rank) * patch.cols);
+    const auto down = upload(patch.down, 0,
+                             static_cast<std::size_t>(patch.rank) * patch.cols);
     const auto* u = reinterpret_cast<const float*>(up.data);
     const auto* d = reinterpret_cast<const float*>(down.data);
     if (!patch.magnitude.data) {
@@ -1036,14 +1068,54 @@ void Runtime::MergeLoras(Matrix& weight, std::span<const LoraTerm> terms) {
   Check(hipGetLastError());
 }
 
+void ValidateAdapter(const Weight& base, const LoraPatch& p) {
+  if (base.convrot_scales &&
+      (p.diff.data || p.magnitude.data || p.base_row ||
+       p.rows != base.shape[0] || p.cols != base.shape[1] || p.rank <= 0))
+    throw std::invalid_argument("ConvRot requires a full low-rank pair: " +
+                                p.target);
+}
+
 std::vector<std::string> Runtime::SetLoras(
     std::map<std::string, std::vector<LoraTerm>, std::less<>> terms) {
+  // Do not merge an unrotated delta into rotated INT8 codes. Keep all
+  // adapter data separate and commit the set only after validation/upload.
+  decltype(branches_) next_branches;
+  std::size_t bytes = 0;
+  for (auto it = terms.begin(); it != terms.end();) {
+    const auto& base = weights_.Get(it->first);
+    if (!base.convrot_scales) {
+      ++it;
+      continue;
+    }
+    auto& dest = next_branches[it->first];
+    for (const auto& term : it->second) {
+      const auto& p = *term.patch;
+      ValidateAdapter(base, p);
+      const auto a = std::size_t(p.rank) * p.cols,
+                 b = std::size_t(p.rank) * p.rows;
+      auto down = LoraFloats(p.down, 0, a);
+      auto up = LoraFloats(p.up, std::size_t(p.first_row) * p.rank, b);
+      std::vector<float> transpose(b);
+      for (int r = 0; r < p.rows; r++)
+        for (int i = 0; i < p.rank; i++)
+          transpose[std::size_t(i) * p.rows + r] =
+              up[std::size_t(r) * p.rank + i];
+      auto da = Raw(a * 4), db = Raw(b * 4);
+      UploadMapped(da.data, down.data(), a * 4);
+      UploadMapped(db.data, transpose.data(), b * 4);
+      dest.push_back(
+          {std::move(da), std::move(db), p.rank, p.scale * term.strength});
+      bytes += (a + b) * 4;
+    }
+    it = terms.erase(it);
+  }
   std::vector<std::string> rebuild;
   const auto drop = [&](const std::string& name) {
     const auto it = device_weights_.find(name);
     if (it == device_weights_.end())
       return false;
-    weight_bytes_ -= it->second.size() * 2;
+    weight_bytes_ -= it->second.bytes();
     device_weights_.erase(it);
     return true;
   };
@@ -1061,6 +1133,8 @@ std::vector<std::string> Runtime::SetLoras(
     drop(name);
     rebuild.push_back(name);
   }
+  branches_ = std::move(next_branches);
+  adapter_bytes_ = bytes;
   loras_ = std::move(terms);
   return rebuild;
 }
@@ -1069,7 +1143,7 @@ void Runtime::Evict(std::string_view prefix) {
   Synchronize();
   for (auto it = device_weights_.begin(); it != device_weights_.end();) {
     if (it->first.starts_with(prefix)) {
-      weight_bytes_ -= it->second.size() * 2;
+      weight_bytes_ -= it->second.bytes();
       it = device_weights_.erase(it);
     } else {
       ++it;
@@ -1077,6 +1151,23 @@ void Runtime::Evict(std::string_view prefix) {
   }
   std::erase(prefetched_groups_, prefix);
   Trim();
+}
+
+bool Runtime::EqualRows(const Matrix& a, const Matrix& b, int rows) {
+  if (rows < 1 || rows > a.rows || rows > b.rows || a.cols != b.cols ||
+      a.scales || b.scales || a.packed || b.packed)
+    throw std::logic_error("invalid prefix comparison");
+  auto flag = Raw(sizeof(unsigned));
+  const auto count = std::size_t(rows) * a.cols;
+  Check(hipMemsetAsync(flag.data, 0, sizeof(unsigned), stream_));
+  DifferentBits<<<Blocks(count), 256, 0, stream_>>>(
+      a.data, b.data, count, reinterpret_cast<unsigned*>(flag.data));
+  Check(hipGetLastError());
+  unsigned different;
+  Check(hipMemcpyAsync(&different, flag.data, sizeof(different),
+                       hipMemcpyDeviceToHost, stream_));
+  Synchronize();
+  return different == 0;
 }
 
 Matrix Runtime::HeadLayout(const Matrix& x) {
@@ -1140,7 +1231,8 @@ std::size_t Runtime::MissingBytes(std::string_view prefix) const {
   std::size_t bytes = 0;
   for (const auto& [name, w] : weights_.Group(prefix))
     if (!device_weights_.contains(name))
-      bytes += w->bytes / (w->bf16 ? 1 : 2);
+      bytes += w->convrot_scales ? w->bytes + w->shape[0] * sizeof(float)
+                                 : w->bytes / (w->bf16 ? 1 : 2);
   return bytes;
 }
 
@@ -1162,6 +1254,7 @@ void Runtime::Trim() {
   Synchronize();
   packed_source_ = {};
   packed_input_ = {};
+  branch_input_ = {};
   pool_->Clear();
 }
 
@@ -1170,11 +1263,12 @@ Matrix Runtime::PackedInput(const Matrix& x) {
     return x;
   // Inputs are immutable. Retaining the source owner prevents pool reuse
   // from mistaking a new tensor for a cached QKV/gate-up input.
-  if (packed_source_.data != x.data || packed_source_.rows != x.rows ||
-      packed_source_.cols != x.cols) {
+  if (packed_input_.scales || packed_source_.data != x.data ||
+      packed_source_.rows != x.rows || packed_source_.cols != x.cols) {
     auto packed = New(x.rows, x.cols);
     PackDense16(x.data, packed.data, x.rows, x.cols, stream_);
     packed.packed = true;
+    branch_input_ = {};
     packed_source_ = x;
     packed_input_ = std::move(packed);
   }
@@ -1227,9 +1321,69 @@ void Runtime::Matmul(const Matrix& x, const Matrix& w, Matrix& output,
   Check(hipGetLastError());
 }
 
+Matrix Runtime::ConvRotBuffer(int rows, int cols) {
+  auto result = Raw(std::size_t(rows) * (cols + sizeof(float)));
+  result.rows = rows;
+  result.cols = cols;
+  result.scales = reinterpret_cast<float*>(
+      reinterpret_cast<std::byte*>(result.data) + result.size());
+  return result;
+}
+
+Matrix Runtime::ConvRotInput(const Matrix& x) {
+  if (!packed_input_.scales || packed_source_.data != x.data ||
+      packed_source_.rows != x.rows || packed_source_.cols != x.cols) {
+    auto q = ConvRotBuffer(x.rows, x.cols);
+    QuantizeConvRot(x.data, q.data, q.scales, x.rows, x.cols, stream_);
+    Check(hipGetLastError());
+    branch_input_ = {};
+    packed_source_ = x;
+    packed_input_ = std::move(q);
+  }
+  return packed_input_;
+}
+
+void Runtime::ApplyBranches(const Matrix& x, Matrix& out,
+                            std::span<const Branch> terms) {
+  // ConvRotInput owns the immutable input until a different projection.
+  // Q, K and V share the same FP32 expansion as well as the rotated codes.
+  if (!branch_input_.data) {
+    branch_input_ = Raw(x.size() * 4);
+    Bf16ToFloat<<<Blocks(x.size()), 256, 0, stream_>>>(
+        Ptr(x), reinterpret_cast<float*>(branch_input_.data), x.size());
+    Check(hipGetLastError());
+  }
+  auto* fp = reinterpret_cast<float*>(branch_input_.data);
+  const float one = 1, zero = 0;
+  for (const auto& term : terms) {
+    auto tmp = Raw(std::size_t(x.rows) * term.rank * 4);
+    auto* hidden = reinterpret_cast<float*>(tmp.data);
+    BlasCheck(hipblasSgemm(blas_, HIPBLAS_OP_T, HIPBLAS_OP_N, term.rank, x.rows,
+                           x.cols, &one,
+                           reinterpret_cast<const float*>(term.down.data),
+                           x.cols, fp, x.cols, &zero, hidden, term.rank));
+    AddConvRotLora(out.data, hidden,
+                   reinterpret_cast<const float*>(term.up.data), x.rows,
+                   out.cols, term.rank, term.scale, stream_);
+    Check(hipGetLastError());
+  }
+}
+
 Matrix Runtime::Linear(const Matrix& x, const std::string& name) {
-  const auto w = Weight(name + ".weight");
+  const auto key = name + ".weight";
+  const auto w = Weight(key);
   auto out = New(x.rows, w.rows);
+  if (w.scales) {
+    if (x.packed || x.cols != w.cols || key.ends_with(".embed_tokens.weight"))
+      throw std::logic_error("ConvRot projection shape mismatch: " + key);
+    const auto q = ConvRotInput(x);
+    ProjectConvRot(w.data, w.scales, q.data, q.scales, out.data, x.rows, w.rows,
+                   w.cols, stream_);
+    Check(hipGetLastError());
+    if (auto it = branches_.find(key); it != branches_.end())
+      ApplyBranches(x, out, it->second);
+    return out;
+  }
   Matrix bias;
   if (weights_.Contains(name + ".bias"))
     bias = Weight(name + ".bias");
@@ -1278,6 +1432,8 @@ Matrix Runtime::SwiGlu(const Matrix& gate, const Matrix& up) {
 Matrix Runtime::GatedLinear(const Matrix& x, const std::string& gate,
                             const std::string& up) {
   const auto g = Weight(gate + ".weight"), u = Weight(up + ".weight");
+  if (g.scales && u.scales)
+    return SwiGlu(Linear(x, gate), Linear(x, up));
   if (!g.packed || !u.packed || g.rows != u.rows || g.cols != u.cols ||
       x.cols != g.cols)
     throw std::logic_error("Qwen-Image gated projection contract mismatch");
@@ -1373,12 +1529,19 @@ Matrix Runtime::Attention(const Matrix& q, const Matrix& k, const Matrix& v,
       (!key_limits.empty() &&
        key_limits.size() != static_cast<std::size_t>(q.rows)))
     throw std::logic_error("attention shape mismatch");
-  auto qh = New(q.rows, heads * dim), kh = New(k.rows, heads * dim),
-       vh = New(v.rows, heads * dim);
+  const bool fused = dim == 128 && k.rows >= 512 && q.rows >= 128;
+  // Only the fused kernel can share K/V heads; batched GEMM needs one
+  // contiguous matrix per query head.
+  const int stored_heads =
+      fused && heads == 32 && kv_heads == 8 ? kv_heads : heads;
+  auto qh = New(q.rows, heads * dim), kh = New(k.rows, stored_heads * dim),
+       vh = New(v.rows, stored_heads * dim);
   auto out = New(q.rows, q.cols);
   ReorderHeads(q.data, qh.data, q.rows, heads, heads, dim, false, stream_);
-  ReorderHeads(k.data, kh.data, k.rows, heads, kv_heads, dim, false, stream_);
-  ReorderHeads(v.data, vh.data, v.rows, heads, kv_heads, dim, false, stream_);
+  ReorderHeads(k.data, kh.data, k.rows, stored_heads, kv_heads, dim, false,
+               stream_);
+  ReorderHeads(v.data, vh.data, v.rows, stored_heads, kv_heads, dim, false,
+               stream_);
   Matrix limits;
   if (!key_limits.empty()) {
     for (int n : key_limits)
@@ -1389,7 +1552,8 @@ Matrix Runtime::Attention(const Matrix& q, const Matrix& k, const Matrix& v,
                          hipMemcpyHostToDevice, stream_));
     Synchronize();
   }
-  if (dim == 128 && k.rows >= 512 && q.rows >= 128) {
+  if (fused) {
+    const int kv_group = heads / stored_heads;
     int masked_rows = q.rows;
     while (!key_limits.empty() && masked_rows > 0 &&
            key_limits[masked_rows - 1] == k.rows)
@@ -1400,13 +1564,14 @@ Matrix Runtime::Attention(const Matrix& q, const Matrix& k, const Matrix& v,
       if (masked_rows)
         FusedAttention128(qh.data, kh.data, vh.data, out.data, heads, q.rows,
                           k.rows, 0, stream_, masked_rows,
-                          reinterpret_cast<const int*>(limits.data));
+                          reinterpret_cast<const int*>(limits.data), kv_group);
       FusedAttention128(qh.data, kh.data, vh.data, out.data, heads, q.rows,
-                        k.rows, masked_rows, stream_, q.rows - masked_rows);
+                        k.rows, masked_rows, stream_, q.rows - masked_rows,
+                        nullptr, kv_group);
     } else {
       FusedAttention128(qh.data, kh.data, vh.data, out.data, heads, q.rows,
                         k.rows, 0, stream_, q.rows,
-                        reinterpret_cast<const int*>(limits.data));
+                        reinterpret_cast<const int*>(limits.data), kv_group);
     }
     Check(hipGetLastError());
     return out;
@@ -1505,6 +1670,13 @@ Matrix Runtime::Embed(const Matrix& weights,
                        hipMemcpyHostToDevice, stream_));
   Synchronize();
   auto out = New(static_cast<int>(ids.size()), weights.cols);
+  if (weights.scales) {
+    EmbedConvRot(weights.data, weights.scales,
+                 reinterpret_cast<const unsigned*>(indices.data), out.data,
+                 out.rows, out.cols, stream_);
+    Check(hipGetLastError());
+    return out;
+  }
   Embedding<<<Blocks(out.size()), 256, 0, stream_>>>(
       Ptr(weights), Ptr(out), reinterpret_cast<std::uint32_t*>(indices.data),
       out.rows, out.cols);
@@ -1650,6 +1822,8 @@ Matrix Runtime::VisionPosition(const Matrix& x, int height, int width) {
 }
 
 std::vector<float> Runtime::Download(const Matrix& matrix) {
+  if (matrix.scales)
+    throw std::invalid_argument("BF16 download cannot read ConvRot matrices");
   auto tmp = Raw(matrix.size() * 4);
   Bf16ToFloat<<<Blocks(matrix.size()), 256, 0, stream_>>>(
       Ptr(matrix), reinterpret_cast<float*>(tmp.data), matrix.size());

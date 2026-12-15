@@ -12,7 +12,7 @@ namespace gufo::models::qwen_image_21 {
 
 class Tokenizer {
 public:
-  explicit Tokenizer(const std::filesystem::path& root);
+  explicit Tokenizer(const std::filesystem::path& root, bool comfy = false);
   std::vector<std::uint32_t> Encode(std::string_view input) const;
 
 private:

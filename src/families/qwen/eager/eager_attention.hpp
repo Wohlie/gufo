@@ -24,7 +24,7 @@ struct KeySegments {
 /// Queries are head-major `[heads][rows][128]`; the output is row-major
 /// `[query][heads][128]`. `limits[q]`, when given, is the number of visible
 /// keys of query q (causal masks). Query head h reads key head
-/// `h / kv_group`; `kv_group` is 1 or 2.
+/// `h / kv_group`; `kv_group` is 1 or 2, or 4 for contiguous Qwen3-VL K/V.
 void FusedAttention128(const std::uint16_t* queries, const std::uint16_t* keys,
                        const std::uint16_t* values, std::uint16_t* output,
                        int heads, int rows, int count, int query_start,

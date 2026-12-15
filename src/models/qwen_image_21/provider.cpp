@@ -16,43 +16,13 @@ public:
   ext::ImageResult Generate(
       const ext::ImageRequest& request,
       const ext::CancellationCheck& is_cancelled) override {
-    Request req{
-        .prompt = ConditionPrompt(request.prompt, request.background),
-        .width = request.width,
-        .height = request.height,
-        .steps = request.steps,
-        .seed = request.seed,
-        .background = request.background,
-        .loras = request.loras,
-        .negative_prompt = request.negative_prompt,
-        .guidance_scale = request.guidance_scale,
-        .init_image = request.init_image,
-        .strength = request.strength,
-    };
-    req.images.reserve(request.images.size());
-    for (const auto& img : request.images) {
-      req.images.push_back(Image{img.width, img.height, img.rgba});
-    }
-    auto result = model_->Generate(req, is_cancelled);
-    return ext::ImageResult{
-        .image =
-            ext::ImageBuffer{
-                .width = result.image.width,
-                .height = result.image.height,
-                .rgba = std::move(result.image.rgba),
-            },
-        .metrics =
-            ext::ImageMetrics{
-                .prompt_ms = result.metrics.prompt_ms,
-                .denoise_ms = result.metrics.denoise_ms,
-                .vae_ms = result.metrics.vae_ms,
-                .total_ms = result.metrics.total_ms,
-                .resident_weight_bytes = result.metrics.resident_weight_bytes,
-                .steps = result.metrics.steps,
-                .lora_ms = result.metrics.lora_ms,
-                .guidance_scale = result.metrics.guidance_scale,
-            },
-    };
+    // Each seed in an edit series sees the same immutable uploads. Only the
+    // transparency framing needs a different request.
+    if (request.background != ext::ImageBackground::kTransparent)
+      return model_->Generate(request, is_cancelled);
+    auto framed = request;
+    framed.prompt = ConditionPrompt(request.prompt, request.background);
+    return model_->Generate(framed, is_cancelled);
   }
 
   std::optional<ext::ImageCapabilities> Capabilities() const override {

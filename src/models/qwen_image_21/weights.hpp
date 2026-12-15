@@ -24,6 +24,9 @@ struct Weight {
   /// Index into Weights::Files() and byte offset of `data` in that file.
   std::uint32_t file{0};
   std::uint64_t offset{0};
+  /// Non-null for signed INT8 ConvRot (group 256): mapped, potentially
+  /// unaligned F32 [rows,1] scales. `bytes` covers only the INT8 matrix.
+  const void* convrot_scales{nullptr};
 };
 
 json::Value ReadJson(const std::filesystem::path& path);
@@ -43,15 +46,18 @@ public:
   std::span<const core::GgufMappedRegion> Files() const { return files_; }
   const json::Value& VaeConfig() const { return vae_config_; }
   const SamplingConfig& Sampling() const { return sampling_; }
+  bool IsConvRot() const { return comfy_; }
 
 private:
-  void Load(const std::filesystem::path& file, const std::string& prefix);
+  void Load(const std::filesystem::path& file, const std::string& prefix,
+            bool comfy = false);
   std::vector<std::shared_ptr<void>> mappings_;
   std::vector<std::span<const std::byte>> regions_;
   std::vector<core::GgufMappedRegion> files_;
   std::map<std::string, Weight, std::less<>> weights_;
   json::Value vae_config_;
   SamplingConfig sampling_;
+  bool comfy_{false};
 };
 
 }  // namespace gufo::models::qwen_image_21

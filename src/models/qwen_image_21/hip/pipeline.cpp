@@ -4,8 +4,10 @@
 #include <bit>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <gufo/ext/families/qwen/control_tokens/control_tokens.hpp>
 #include <gufo/ext/host.hpp>
+#include <gufo/ext/sha256.hpp>
 #include <map>
 #include <mutex>
 #include <numeric>
@@ -15,6 +17,7 @@
 #include <string>
 #include <utility>
 
+#include "src/models/qwen_image_21/hip/figure_cache.hpp"
 #include "src/models/qwen_image_21/hip/memory.hpp"
 #include "src/models/qwen_image_21/hip/runtime.hpp"
 #include "src/models/qwen_image_21/tokenizer.hpp"
@@ -23,9 +26,18 @@ namespace gufo::models::qwen_image_21 {
 namespace {
 
 using hip::Activation;
+using hip::DiffusionContext;
+using hip::EditAvailable;
+using hip::EditCache;
+using hip::Figure;
+using hip::FigureKey;
+using hip::kHostReserveBytes;
+using hip::kMinimumFreeBytes;
 using hip::Matrix;
 using hip::Norm;
+using hip::ReferenceFeatures;
 using hip::Runtime;
+using hip::Visual;
 using Clock = std::chrono::steady_clock;
 
 float Bf16(float x) {
@@ -63,11 +75,6 @@ Observer Prefixed(const Observer& observer, std::string prefix) {
 Matrix Concat(Runtime& rt, std::initializer_list<Matrix> values) {
   return rt.Concat(std::span(values.begin(), values.size()));
 }
-
-struct Visual {
-  Matrix embedded;
-  std::array<Matrix, 3> deep;
-};
 
 Matrix VisionMerge(Runtime& rt, const Matrix& x, const std::string& name,
                    bool postshuffle) {
@@ -169,21 +176,10 @@ struct EncodedPrompt {
   std::size_t drop{0};
 };
 
-EncodedPrompt EncodePrompt(Runtime& rt, const Tokenizer& tokenizer,
-                           const Request& request,
-                           const CancellationCheck& cancelled,
-                           const Observer& observer) {
-  EncodedPrompt output;
-  std::string text(kSystem);
-  text.append(tokenization::kImStart).append("user\n");
-  for (std::size_t i = 0; i < request.images.size(); ++i) {
-    if (i)
-      text += ' ';
-    text += "<image" + std::to_string(i + 1) + ">";
-    text.append(tokenization::kVisionStart)
-        .append(tokenization::kImagePad)
-        .append(tokenization::kVisionEnd);
-    const auto& image = request.images[i];
+std::vector<Image> ResizeReferences(std::span<const Image> images) {
+  std::vector<Image> resized;
+  resized.reserve(images.size());
+  for (const auto& image : images) {
     const double ratio = static_cast<double>(image.width) / image.height;
     const double width = std::sqrt(1024.0 * 1024 * ratio);
     const double height = width / ratio;
@@ -192,7 +188,27 @@ EncodedPrompt EncodePrompt(Runtime& rt, const Tokenizer& tokenizer,
     if (rw < 32 || rh < 32 || rw > 8192 || rh > 8192)
       throw std::invalid_argument(
           "reference image aspect ratio exceeds limits");
-    output.images.push_back(ResizeImage(image, rw, rh));
+    resized.push_back(ResizeImage(image, rw, rh));
+  }
+  return resized;
+}
+
+EncodedPrompt EncodePrompt(Runtime& rt, const Tokenizer& tokenizer,
+                           const Request& request, std::vector<Image> images,
+                           const CancellationCheck& cancelled,
+                           const Observer& observer,
+                           ReferenceFeatures* features = nullptr) {
+  EncodedPrompt output;
+  output.images = std::move(images);
+  std::string text(kSystem);
+  text.append(tokenization::kImStart).append("user\n");
+  for (std::size_t i = 0; i < output.images.size(); ++i) {
+    if (i)
+      text += ' ';
+    text += "<image" + std::to_string(i + 1) + ">";
+    text.append(tokenization::kVisionStart)
+        .append(tokenization::kImagePad)
+        .append(tokenization::kVisionEnd);
   }
   text += request.prompt.empty() ? " " : request.prompt;
   text.append(tokenization::kImEnd).append("\n");
@@ -201,6 +217,8 @@ EncodedPrompt EncodePrompt(Runtime& rt, const Tokenizer& tokenizer,
   std::vector<int> image_positions;
   std::vector<std::array<int, 3>> positions;
   std::vector<Visual> visuals;
+  visuals.reserve(output.images.size());
+  int common_end = 0;
   std::size_t image_index = 0;
   int position = 0;
   for (const auto id : raw_ids) {
@@ -221,7 +239,17 @@ EncodedPrompt EncodePrompt(Runtime& rt, const Tokenizer& tokenizer,
         positions.push_back({position, position + y, position + x});
       }
     position += std::max(h, w);
-    visuals.push_back(EncodeVision(rt, image, cancelled, observer));
+    if (features && image_index == features->common)
+      common_end = static_cast<int>(output.ids.size());
+    auto* cached =
+        features ? &features->slots[image_index - 1]->visual : nullptr;
+    if (cached && cached->embedded.data) {
+      visuals.push_back(*cached);
+    } else {
+      visuals.push_back(EncodeVision(rt, image, cancelled, observer));
+      if (cached)
+        *cached = visuals.back();
+    }
   }
   if (image_index != output.images.size())
     throw std::logic_error("image prompt layout mismatch");
@@ -252,9 +280,37 @@ EncodedPrompt EncodePrompt(Runtime& rt, const Tokenizer& tokenizer,
       frequencies[(token * 64 + pair) * 2] = std::cos(angle);
       frequencies[(token * 64 + pair) * 2 + 1] = std::sin(angle);
     }
-  const auto rope = rt.UploadFloat(frequencies, x.rows, 128);
+  // Causal Qwen3-VL: keep whole query tiles and absolute key limits. The
+  // suffix must still use the same fused reduction, never the short BLAS path.
+  const auto* prior = features ? features->prior.get() : nullptr;
+  auto* capture = features ? features->capture.get() : nullptr;
+  const int total = x.rows;
+  const int image_end = capture ? image_positions.back() + 1 : 0;
+  int skip = 0;
+  if (prior && total >= 512 && common_end > 0 &&
+      common_end <= prior->hidden.rows &&
+      std::equal(output.ids.begin(), output.ids.begin() + common_end,
+                 prior->ids.begin())) {
+    skip = std::min(common_end, total - 128) / 128 * 128;
+  }
+  if (skip) {
+    features->skipped = skip;
+    x = x.Slice(skip, total - skip);
+    const auto first =
+        std::lower_bound(image_positions.begin(), image_positions.end(), skip);
+    const int dropped = static_cast<int>(first - image_positions.begin());
+    image_positions.erase(image_positions.begin(), first);
+    for (auto& index : image_positions)
+      index -= skip;
+    for (auto& m : deep)
+      m = m.Slice(dropped, m.rows - dropped);
+  }
+  if (capture)
+    capture->ids.assign(output.ids.begin(), output.ids.begin() + image_end);
+  const auto rope =
+      rt.UploadFloat(std::span(frequencies).subspan(skip * 128), x.rows, 128);
   std::vector<int> limits(x.rows);
-  std::iota(limits.begin(), limits.end(), 1);
+  std::iota(limits.begin(), limits.end(), skip + 1);
   rt.Observe(observer, "text.embedding", x);
   for (int layer = 0; layer < 36; ++layer) {
     Cancel(cancelled);
@@ -265,13 +321,21 @@ EncodedPrompt EncodePrompt(Runtime& rt, const Tokenizer& tokenizer,
                                         Norm::kRms, p + ".self_attn.q_norm")
                                .Reshape(x.rows, 4096),
                            32, 128, rope, 2);
-    const auto k = rt.Rope(
+    auto k = rt.Rope(
         rt.Normalize(
               rt.Linear(norm, p + ".self_attn.k_proj").Reshape(x.rows * 8, 128),
               Norm::kRms, p + ".self_attn.k_norm")
             .Reshape(x.rows, 1024),
         8, 128, rope, 2);
-    const auto v = rt.Linear(norm, p + ".self_attn.v_proj");
+    auto v = rt.Linear(norm, p + ".self_attn.v_proj");
+    if (skip) {
+      k = Concat(rt, {prior->keys[layer].Slice(0, skip), k});
+      v = Concat(rt, {prior->values[layer].Slice(0, skip), v});
+    }
+    if (capture) {
+      capture->keys[layer] = k.Slice(0, image_end);
+      capture->values[layer] = v.Slice(0, image_end);
+    }
     x = rt.Add(x, rt.Linear(rt.Attention(q, k, v, 32, 8, 128, limits),
                             p + ".self_attn.o_proj"));
     const auto norm2 =
@@ -279,10 +343,14 @@ EncodedPrompt EncodePrompt(Runtime& rt, const Tokenizer& tokenizer,
     x = rt.Add(x, rt.Linear(rt.SwiGlu(rt.Linear(norm2, p + ".mlp.gate_proj"),
                                       rt.Linear(norm2, p + ".mlp.up_proj")),
                             p + ".mlp.down_proj"));
-    if (layer < 3 && !visuals.empty())
+    if (layer < 3 && !image_positions.empty())
       x = rt.ReplaceRows(x, deep[layer], image_positions, true);
     rt.Observe(observer, "text.block." + std::to_string(layer), x);
   }
+  if (skip)
+    x = Concat(rt, {prior->hidden.Slice(0, skip), x});
+  if (capture)
+    capture->hidden = x.Slice(0, image_end);
   // The diffusion checkpoint expects pre-final-norm hidden states.
   output.hidden = x.Slice(static_cast<int>(output.drop),
                           x.rows - static_cast<int>(output.drop));
@@ -410,22 +478,6 @@ Image DecodeVae(Runtime& rt, const Weights& weights, const Matrix& latent,
   return image;
 }
 
-struct DiffusionContext {
-  Matrix prefix;
-  Matrix rope;
-  std::vector<int> limits;
-  std::array<Matrix, 32> keys, values;
-  // Leading condition rows taken from `base`'s caches instead of `prefix`.
-  // Block-causal rows never see later tokens, so a prefix that is identical
-  // in both prompts (the reference images before the prompt text) has
-  // identical K/V for the negative pass. `rope` and `limits` cover only the
-  // own rows; limits count keys in the full sequence.
-  const DiffusionContext* base{nullptr};
-  int shared_rows{0};
-  // Prefill already filled keys/values; every step then runs target rows.
-  bool prefilled{false};
-};
-
 /// Leading encoder tokens shared by two prompts with the same references,
 /// ending after the last shared reference image; 0 without one. The
 /// remaining tail is never empty.
@@ -449,7 +501,8 @@ DiffusionContext PrepareDiffusion(Runtime& rt, const Weights& weights,
                                   int width, const CancellationCheck& cancelled,
                                   const Observer& observer,
                                   const DiffusionContext* base = nullptr,
-                                  int shared_tokens = 0) {
+                                  int shared_tokens = 0,
+                                  ReferenceFeatures* features = nullptr) {
   DiffusionContext context;
   context.base = shared_tokens ? base : nullptr;
   auto text = rt.Linear(
@@ -474,16 +527,26 @@ DiffusionContext PrepareDiffusion(Runtime& rt, const Weights& weights,
       const int h = image.height / 16, w = image.width / 16;
       if (shared && cursor + slots > shared_tokens)
         throw std::logic_error("shared condition ends inside an image");
-      if (!shared)
-        parts.push_back(
-            rt.Linear(EncodeVae(rt, weights, image, cancelled, observer),
-                      "transformer.img_in"));
+      if (!shared) {
+        auto* cached =
+            features ? &features->slots[image_index - 1]->projected : nullptr;
+        if (cached && cached->data) {
+          parts.push_back(*cached);
+        } else {
+          parts.push_back(
+              rt.Linear(EncodeVae(rt, weights, image, cancelled, observer),
+                        "transformer.img_in"));
+          if (cached)
+            *cached = parts.back();
+        }
+      }
       const int end = static_cast<int>(positions.size()) + h * w;
       for (int y = 0; y < h; ++y)
         for (int x = 0; x < w; ++x) {
           positions.push_back({position, y - (h - h / 2), x - (w - w / 2)});
           context.limits.push_back(end);
         }
+      context.image_ends.push_back(end);
       position += std::max(h, w);
       cursor += slots;
     } else {
@@ -541,9 +604,6 @@ int ConditionRows(const EncodedPrompt& prompt) {
 
 // About one 1 MP reference: 0-1 references keep every weight resident.
 constexpr int kReleaseEncoderRows = 6144;
-// Host RAM left to Windows and other processes when shared GPU memory grows.
-constexpr std::uint64_t kHostReserveBytes = 3ULL << 30;
-constexpr std::uint64_t kMinimumFreeBytes = 512ULL << 20;
 
 /// DiT rows of encoder tokens [begin, end): 4 per image token, 1 otherwise.
 int RowsOf(const EncodedPrompt& prompt, std::size_t begin, std::size_t end) {
@@ -577,6 +637,8 @@ std::uint64_t LargeRequestBytes(const Runtime& rt, const EncodedPrompt& prompt,
 }
 constexpr std::size_t kDefaultCacheBytes = 8ULL << 30;
 constexpr std::size_t kLargeRequestCacheBytes = 2ULL << 30;
+constexpr int kPrefillChunk = 4096;
+constexpr int kMaxRetainedRows = 16384;
 
 /// Fill the condition K/V caches before the first step, without the target
 /// rows. Block-causal condition rows never attend to the target and use the
@@ -586,11 +648,10 @@ constexpr std::size_t kLargeRequestCacheBytes = 2ULL << 30;
 /// spans are returned after every layer.
 void Prefill(Runtime& rt, DiffusionContext& context, float sigma,
              const CancellationCheck& cancelled) {
-  constexpr int kChunk = 4096;
   const int rows = context.prefix.rows;
   std::vector<std::pair<int, int>> chunks;
-  for (int start = 0; start < rows; start += kChunk)
-    chunks.emplace_back(start, std::min(kChunk, rows - start));
+  for (int start = 0; start < rows; start += kPrefillChunk)
+    chunks.emplace_back(start, std::min(kPrefillChunk, rows - start));
   // The fused attention kernel needs at least 128 query rows.
   if (chunks.size() > 1 && chunks.back().second < 128) {
     chunks[chunks.size() - 2].second += chunks.back().second;
@@ -624,16 +685,17 @@ void Prefill(Runtime& rt, DiffusionContext& context, float sigma,
     const auto p = "transformer.transformer_blocks." + std::to_string(layer);
     // Image rows attend to their whole image block, which can extend past a
     // chunk: first project every chunk, then attend.
-    auto queries = rt.New(rows, 4096), keys = rt.New(rows, 4096),
-         values = rt.New(rows, 4096);
+    auto queries = layer == 31 ? Matrix{} : rt.New(rows, 4096);
+    auto keys = rt.New(rows, 4096), values = rt.New(rows, 4096);
     for (const auto [start, count] : chunks) {
       const auto rope = context.rope.Slice(start, count);
       // Every row is a condition row: modulation part with timestep zero.
       const auto norm =
           rt.NormalizeModulate(x.Slice(start, count), factors, 0, count);
-      rt.CopyRows(queries, start,
-                  rt.NormalizeRope(rt.Linear(norm, p + ".attn.to_q"),
-                                   p + ".attn.norm_q", 32, rope));
+      if (layer != 31)
+        rt.CopyRows(queries, start,
+                    rt.NormalizeRope(rt.Linear(norm, p + ".attn.to_q"),
+                                     p + ".attn.norm_q", 32, rope));
       rt.CopyRows(keys, start,
                   rt.NormalizeRope(rt.Linear(norm, p + ".attn.to_k"),
                                    p + ".attn.norm_k", 32, rope));
@@ -669,7 +731,8 @@ void Prefill(Runtime& rt, DiffusionContext& context, float sigma,
     }
     context.keys[layer] = std::move(head_keys);
     context.values[layer] = std::move(head_values);
-    rt.Trim();
+    if (rows > kPrefillChunk)
+      rt.Trim();
   }
   context.prefilled = true;
 }
@@ -728,8 +791,13 @@ Matrix Denoise(Runtime& rt, DiffusionContext& context, const Matrix& latent,
       attended = rt.SegmentedAttention(q, segments);
     } else if (prefix) {
       // Copy only prefix rows: a view would pin full target K/V for all layers.
-      context.keys[layer] = rt.Concat(std::array{k.Slice(0, prefix)});
-      context.values[layer] = rt.Concat(std::array{v.Slice(0, prefix)});
+      if (context.keep_heads) {
+        context.keys[layer] = rt.HeadLayout(k.Slice(0, prefix));
+        context.values[layer] = rt.HeadLayout(v.Slice(0, prefix));
+      } else {
+        context.keys[layer] = rt.Concat(std::array{k.Slice(0, prefix)});
+        context.values[layer] = rt.Concat(std::array{v.Slice(0, prefix)});
+      }
       if (context.shared_rows) {
         k = Concat(
             rt, {context.base->keys[layer].Slice(0, context.shared_rows), k});
@@ -759,6 +827,8 @@ Matrix Denoise(Runtime& rt, DiffusionContext& context, const Matrix& latent,
         observer,
         "dit." + std::to_string(step) + ".block." + std::to_string(layer), x);
   }
+  if (prefix && context.keep_heads)
+    context.prefilled = true;
   const auto scale = rt.Linear(activated, "transformer.norm_out.linear");
   rt.Observe(observer, "dit." + std::to_string(step) + ".output_scale", scale);
   x = rt.NormalizeModulate(x.Slice(prefix, latent.rows),
@@ -769,6 +839,59 @@ Matrix Denoise(Runtime& rt, DiffusionContext& context, const Matrix& latent,
   return x;
 }
 
+bool SharePrefix(Runtime& rt, const DiffusionContext& prior,
+                 DiffusionContext& next, std::size_t common) {
+  if (!prior.prefilled || !common)
+    return false;
+  const int rows = next.prefix.rows;
+  const int end = next.image_ends.at(common - 1);
+  // Keep the original query tile boundaries and a fused suffix. Even if
+  // a tile stops inside an image, all of that image influenced its keys.
+  const int alignment = rows > kReleaseEncoderRows ? kPrefillChunk : 128;
+  const int shared = std::min(end, rows - 128) / alignment * alignment;
+  if (shared <= 0 || prior.image_ends.at(common - 1) != end ||
+      !std::equal(next.limits.begin(), next.limits.begin() + end,
+                  prior.limits.begin()) ||
+      !rt.EqualRows(prior.prefix, next.prefix, end) ||
+      !rt.EqualRows(prior.rope, next.rope, end))
+    return false;
+  next.base = &prior;
+  next.shared_rows = shared;
+  next.prefix = next.prefix.Slice(shared, rows - shared);
+  next.rope = next.rope.Slice(shared, next.rope.rows - shared);
+  next.limits.erase(next.limits.begin(), next.limits.begin() + shared);
+  return true;
+}
+
+// A different figure must survive eviction of the old one and be able to
+// share its own longer prefix. Join each layer once, without reprojecting it
+// or keeping an extra full set of K/V buffers alive.
+void DetachFigure(Runtime& rt, DiffusionContext& suffix,
+                  DiffusionContext full) {
+  const int shared = suffix.shared_rows;
+  const int rows = full.prefix.rows;
+  const auto join = [&](const Matrix& first, Matrix& last) {
+    auto out = rt.New(rows, 4096);
+    constexpr std::size_t row_bytes = 128 * sizeof(std::uint16_t);
+    const auto copy = [&](const Matrix& source, int start, int count) {
+      hip::Check(hipMemcpy2DAsync(out.data + start * 128, rows * row_bytes,
+                                  source.data, source.rows * row_bytes,
+                                  count * row_bytes, 32,
+                                  hipMemcpyDeviceToDevice, rt.stream()));
+    };
+    copy(first, 0, shared);
+    copy(last, shared, rows - shared);
+    last = {};
+    return out;
+  };
+  for (std::size_t i = 0; i < full.keys.size(); ++i) {
+    full.keys[i] = join(suffix.base->keys[i], suffix.keys[i]);
+    full.values[i] = join(suffix.base->values[i], suffix.values[i]);
+  }
+  full.prefilled = true;
+  suffix = std::move(full);
+}
+
 }  // namespace
 
 struct Model::Impl {
@@ -777,6 +900,7 @@ struct Model::Impl {
   // The runtime's adapter terms point into these patches.
   std::map<std::string, LoraAdapter, std::less<>> loras;
   Runtime runtime;
+  EditCache cache;
   std::mutex mutex;
   // Under `mutex`: the set whose weights the runtime has built; reset while
   // a switch is unfinished so the next request completes it.
@@ -786,7 +910,7 @@ struct Model::Impl {
   mutable std::mutex active_mutex;
   std::atomic<bool> lost{false};
   explicit Impl(const std::filesystem::path& root)
-      : weights(root), tokenizer(root), runtime(weights) {}
+      : weights(root), tokenizer(root, weights.IsConvRot()), runtime(weights) {}
   double SelectLoras(const std::vector<Lora>& requested,
                      const CancellationCheck& cancelled);
 };
@@ -819,6 +943,10 @@ double Model::Impl::SelectLoras(const std::vector<Lora>& requested,
   }
   installed.reset();
   try {
+    if (cache.Bytes()) {
+      cache.Trim(0);
+      runtime.Trim();
+    }
     const auto rebuild = runtime.SetLoras(std::move(terms));
     // Stream the dropped weights from the files in bounded batches, as on
     // first load (#830): rebuilding them through the mapping would leave the
@@ -866,6 +994,8 @@ LoraInfo Model::AddLora(const std::string& name,
     return weights.Contains(tensor) ? weights.Get(tensor).shape
                                     : std::vector<int>{};
   });
+  for (const auto& patch : adapter.patches())
+    hip::ValidateAdapter(weights.Get(patch.target), patch);
   LoraInfo info{adapter.format(), adapter.patches().size(), adapter.min_rank(),
                 adapter.max_rank()};
   impl_->loras.emplace(name, std::move(adapter));
@@ -899,63 +1029,127 @@ Result Model::Generate(const Request& request,
   const auto Log = [](const std::string& line) {
     server::Logger::Info("image", line);
   };
-  // Memory per phase (debug): device budget, pool cache, resident weights.
+  // Separate encoder from conditioning (including reference VAE). Only debug
+  // runs synchronize here, so timestamps include outstanding GPU work.
+  auto phase_start = start;
   const auto report = [&](std::string_view phase) {
     if (!server::Logger::Enabled(server::LogLevel::kDebug))
       return;
     rt.Synchronize();
+    const auto elapsed = Milliseconds(phase_start);
+    phase_start = Clock::now();
     server::Logger::Debug(
-        "image", "event=memory phase=" + std::string(phase) + " " +
+        "image", "event=memory phase=" + std::string(phase) +
+                     " phase_ms=" + std::to_string(elapsed) + " " +
                      hip::QueryDeviceMemory().Describe() + " pool_cached_mib=" +
                      std::to_string(rt.CachedBytes() >> 20) +
                      " weights_mib=" + std::to_string(rt.WeightBytes() >> 20));
   };
-  // Large requests stop cleanly when the shared segment runs out anyway.
-  const auto GuardMemory = [&](int step) {
-    const auto memory = hip::QueryDeviceMemory();
-    if (memory.Available(kHostReserveBytes) < kMinimumFreeBytes) {
-      Log("event=memory_exhausted step=" + std::to_string(step) + " " +
-          memory.Describe());
-      throw InsufficientMemory("Qwen-Image ran out of GPU memory at step " +
-                               std::to_string(step) +
-                               "; use fewer or smaller reference images");
-    }
+  const auto available_bytes = [&](const hip::DeviceMemory& memory) {
+    return impl_->weights.IsConvRot() ? EditAvailable(memory)
+                                      : memory.Available(kHostReserveBytes);
   };
+  auto& cache = impl_->cache;
   try {
-    const auto prompt =
-        EncodePrompt(rt, impl_->tokenizer, request, cancelled, observer);
     const int height = request.height / 16, width = request.width / 16;
     // True CFG: a second prompt; its boundaries are observed under
     // "negative.".
     const float guidance = ResolveGuidance(request);
     const bool guided = guidance > 1;
+    auto images = ResizeReferences(request.images);
+    const auto* enabled = std::getenv("GUFO_QWEN21_EDIT_CACHE");
+    bool eligible = enabled && std::string_view(enabled) == "1" &&
+                    impl_->weights.IsConvRot() && !observer.write && !guided &&
+                    request.strength == 1 && !images.empty() &&
+                    height * width <= 8192 && cache.MakeRoom(rt);
+    FigureKey key{{}, request.width, request.height, steps, request.background};
+    std::shared_ptr<Figure> figure;
+    ReferenceFeatures features;
+    bool same = false;
+    std::size_t common = 0;
+    std::optional<DiffusionContext> context;
+    if (eligible) {
+      for (const auto& image : images)
+        key.images.push_back(
+            {image.width, image.height, crypto::Sha256Hex(image.rgba)});
+      figure =
+          cache.figures.Best([&](const FigureKey& k) { return k.Match(key); });
+      if (figure) {
+        const auto& prior = cache.figures.FrontKey();
+        same = prior == key;
+        common = hip::CommonImages(prior.images, key.images);
+        if (same) {
+          if (const auto* found = figure->Find(request.prompt))
+            context = *found;
+        }
+      }
+    } else if (cache.Bytes()) {
+      cache.Trim(0);
+      rt.Trim();
+    }
+    const bool hit = context.has_value();
+    EncodedPrompt prompt;
+    if (hit) {
+      prompt.images = std::move(images);
+      report("condition_hit");
+    } else {
+      if (eligible) {
+        const auto hits = cache.Load(key.images, features);
+        if (hits)
+          report(hits == images.size() ? "references_hit"
+                                       : "partial_references_hit");
+      }
+      prompt =
+          EncodePrompt(rt, impl_->tokenizer, request, std::move(images),
+                       cancelled, observer, eligible ? &features : nullptr);
+      features.prior.reset();
+    }
     const auto negative_observer = Prefixed(observer, "negative.");
     std::optional<EncodedPrompt> negative;
     if (guided) {
       Request text;
       text.prompt = request.negative_prompt;
-      text.images = request.images;
-      negative = EncodePrompt(rt, impl_->tokenizer, text, cancelled,
+      negative = EncodePrompt(rt, impl_->tokenizer, text,
+                              ResizeReferences(request.images), cancelled,
                               negative_observer);
     }
     // Every DiT condition row keeps 32 layers of K and V (512 KiB per row).
-    // With several references these caches outgrow the memory beside all
-    // weights, so the text encoder (16 GB) leaves until the next request.
-    const int condition_rows = ConditionRows(prompt);
-    report("encoded");
+    // Retain a quantized encoder across edits only with measured headroom
+    // for the condition caches, missing weights and the bounded pool.
+    const int condition_rows = hit ? context->shared_rows + context->prefix.rows
+                                   : ConditionRows(prompt);
+    if (!hit) {
+      report("encoded");
+      if (features.skipped)
+        report("encoder_hit");
+    }
     const bool large = condition_rows > kReleaseEncoderRows;
-    if (large) {
-      rt.Evict("text_encoder.model.language_model.");
-      rt.Evict("text_encoder.model.visual.");
-      // Freed temporaries stay cached up to this bound (8 GB otherwise).
+    if (large)
       rt.SetCacheLimit(kLargeRequestCacheBytes);
+    if (large && !hit) {
+      const auto need = LargeRequestBytes(
+          rt, prompt, negative ? &*negative : nullptr, height * width);
+      if (eligible && !cache.MakeRoom(rt, need + kMinimumFreeBytes)) {
+        // The text output is complete. Release even request-owned pins on
+        // evicted entries and run the reference VAE without collecting data.
+        eligible = false;
+        figure.reset();
+        features = {};
+        rt.Trim();
+      }
+      const auto memory_before = hip::QueryDeviceMemory();
+      const bool retain =
+          impl_->weights.IsConvRot() && memory_before.hip_valid &&
+          available_bytes(memory_before) >= need + kMinimumFreeBytes;
+      if (!retain) {
+        rt.Evict("text_encoder.model.language_model.");
+        rt.Evict("text_encoder.model.visual.");
+      }
       // Refuse before the caches fill instead of failing inside a kernel:
       // an exhausted shared segment ends in a launch failure or a driver
       // reset, not in an allocation error.
-      const auto need = LargeRequestBytes(
-          rt, prompt, negative ? &*negative : nullptr, height * width);
       const auto memory = hip::QueryDeviceMemory();
-      const auto available = memory.Available(kHostReserveBytes);
+      const auto available = available_bytes(memory);
       Log("event=memory_check need_mib=" + std::to_string(need >> 20) +
           " available_mib=" + std::to_string(available >> 20) + " " +
           memory.Describe());
@@ -965,11 +1159,39 @@ Result Model::Generate(const Request& request,
             " GiB of GPU memory for " + std::to_string(condition_rows) +
             " condition rows, but only " + std::to_string(available >> 30) +
             " GiB are free; use fewer or smaller reference images");
-      report("released");
+      report(retain ? "retained" : "released");
     }
-    std::optional<DiffusionContext> context;
-    context.emplace(PrepareDiffusion(rt, impl_->weights, prompt, height, width,
-                                     cancelled, observer));
+    // Work on a private set of handles. Only immutable tensors are shared
+    // with an earlier request, including the anchor pinned by `figure`.
+    if (!hit)
+      context.emplace(PrepareDiffusion(rt, impl_->weights, prompt, height,
+                                       width, cancelled, observer, nullptr, 0,
+                                       eligible ? &features : nullptr));
+    // Joint attention below 128 target rows uses a different reduction
+    // path on subsequent steps. Never substitute segmented attention there.
+    const bool retain_heads =
+        eligible && (large || height * width >= 128) &&
+        condition_rows <= kMaxRetainedRows &&
+        std::all_of(impl_->installed->begin(), impl_->installed->end(),
+                    [&](const Lora& adapter) {
+                      const auto& patch = impl_->loras.at(adapter.name);
+                      return patch.min_rank() == 16 && patch.max_rank() == 16;
+                    });
+    std::optional<DiffusionContext> whole;
+    if (!hit && retain_heads) {
+      if (figure && !same)
+        whole = *context;
+      if (figure && SharePrefix(rt, figure->primary.context, *context, common))
+        report("prefix_hit");
+      else
+        whole.reset();
+      context->keep_heads = !large && !context->base;
+    }
+    // A standalone context owns its handles. Don't pin a previous figure
+    // (including all its prompt tails) during prefill or denoising.
+    if (!context->base)
+      figure.reset();
+    prompt.hidden = {};
     std::optional<DiffusionContext> negative_context;
     if (guided) {
       // The references before the prompt text share their K/V with the
@@ -1018,16 +1240,30 @@ Result Model::Generate(const Request& request,
       latent = rt.NoiseMix(latent, init_latent, sigmas[0]);
       rt.Observe(observer, "init.latent", latent);
     }
-    if (large) {
+    if ((large || context->base) && !hit) {
       // Condition caches in head-major layout, filled chunk by chunk.
       Prefill(rt, *context, sigmas[0], cancelled);
+      if (whole) {
+        DetachFigure(rt, *context, std::move(*whole));
+        figure.reset();
+      }
       if (negative_context)
         Prefill(rt, *negative_context, sigmas[0], cancelled);
       report("prefilled");
     }
     for (int step = 0; step < run_steps; ++step) {
-      if (large)
-        GuardMemory(step);
+      if (large) {
+        const auto memory = impl_->weights.IsConvRot()
+                                ? cache.StepMemory(rt, features, eligible)
+                                : hip::QueryDeviceMemory();
+        if (available_bytes(memory) < kMinimumFreeBytes) {
+          Log("event=memory_exhausted step=" + std::to_string(step) + " " +
+              memory.Describe());
+          throw InsufficientMemory("Qwen-Image ran out of GPU memory at step " +
+                                   std::to_string(step) +
+                                   "; use fewer or smaller reference images");
+        }
+      }
       auto velocity = Denoise(rt, *context, latent, sigmas[step], step,
                               cancelled, observer);
       if (guided) {
@@ -1046,16 +1282,44 @@ Result Model::Generate(const Request& request,
     }
     rt.Synchronize();
     result.metrics.denoise_ms = Milliseconds(denoise_start);
-    // The condition caches and DiT temporaries are done; give the VAE
-    // decoder their memory.
     negative_context.reset();
-    context.reset();
+    if (!eligible || hit || condition_rows > kMaxRetainedRows) {
+      context.reset();
+      figure.reset();
+    }
+    if (context && !context->prefilled) {
+      context->keys = {};
+      context->values = {};
+    }
     rt.Trim();
+    if (eligible && !cache.MakeRoom(rt)) {
+      // Only the latent is needed by DecodeVae. Never let optional retained
+      // or pending K/V compete with it under shared-memory pressure.
+      eligible = false;
+      context.reset();
+      figure.reset();
+      features = {};
+      rt.Trim();
+    }
     report("denoised");
     const auto vae_start = Clock::now();
     result.image = DecodeVae(rt, impl_->weights, latent, height, width,
                              cancelled, observer);
     result.metrics.vae_ms = Milliseconds(vae_start);
+    if (eligible && cache.CanPublish(rt, hit)) {
+      cache.Publish(key, features, request.prompt, std::move(figure),
+                    std::move(context), [&] { Cancel(cancelled); });
+      if (server::Logger::Enabled(server::LogLevel::kDebug))
+        cache.Report([](std::size_t inputs, std::size_t encoder,
+                        std::size_t figures) {
+          server::Logger::LogFormatted(
+              server::LogLevel::kDebug, "image",
+              "event=edit_cache inputs_mib=%zu encoder_mib=%zu figures_mib=%zu",
+              inputs, encoder, figures);
+        });
+    } else {
+      Cancel(cancelled);
+    }
     result.metrics.total_ms = Milliseconds(total_start);
     result.metrics.resident_weight_bytes = rt.WeightBytes();
     result.metrics.steps = run_steps;

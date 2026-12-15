@@ -5,6 +5,8 @@ is the [official Diffusers pipeline](../../../../src/models/qwen_image_21/UPSTRE
 with original BF16 safetensors, identical prompts/reference images and shared
 initial noise. [Measured evidence](artifacts/qualification.json).
 
+For the separate local ConvRot WMMA change, [34 projection shapes and 39 HTTP PNGs](../../design/2026-12-12-qwen21-convrot.md#five-projection-trials) matched the previous INT8 implementation bitwise. This checks regression, not parity with the BF16 checkpoint.
+
 | Complete image, 40 steps | Final latent cosine | Decoded-image relative L2 | PNG PSNR |
 | --- | ---: | ---: | ---: |
 | Generate a red cube, 256×256 | 0.999912 | 0.008965 | 48.33 dB |

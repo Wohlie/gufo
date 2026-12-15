@@ -92,7 +92,8 @@ public:
   Model(const Model&) = delete;
   Model& operator=(const Model&) = delete;
 
-  /// One execution at a time. Requests have independent RNG and prefix caches.
+  /// One execution at a time. Independent RNG; the local ConvRot runner can
+  /// opt into bounded reuse of seed-independent reference conditioning.
   Result Generate(const Request& request,
                   const CancellationCheck& cancelled = {},
                   const Observer& observer = {});

@@ -65,6 +65,14 @@ struct Matrix {
   int rows{0};
   int cols{0};
   bool packed{false};
+  // ConvRot codes and FP32 row scales share one allocation. Only the
+  // embedding table is row-major; linear weights and inputs use K16 tiles.
+  float* scales{nullptr};
+  // Full pool block retained by owner, including for slices and reshapes.
+  std::size_t allocation_bytes{0};
+  std::size_t bytes() const {
+    return scales ? size() + 4ULL * rows : size() * 2;
+  }
   std::size_t size() const { return static_cast<std::size_t>(rows) * cols; }
   Matrix Slice(int start, int count) const;
   Matrix Reshape(int r, int c) const;
@@ -80,6 +88,8 @@ void NormalizeRotary128(const std::uint16_t* input, std::uint16_t* output,
                         const std::uint16_t* weight, const float* frequencies,
                         int rows, int heads, float epsilon, hipStream_t stream);
 
+void ValidateAdapter(const Weight& base, const LoraPatch& patch);
+
 class Runtime {
 public:
   explicit Runtime(const Weights& weights);
@@ -91,10 +101,9 @@ public:
   /// FP32 rotary tables; logical storage uses two BF16-sized slots per float.
   Matrix UploadFloat(std::span<const float> values, int rows, int cols);
   Matrix Weight(std::string_view name);
-  /// Replace the adapter terms by target name. Weights whose terms change
-  /// are dropped and rebuild from the checkpoint originals on next use. Returns
-  /// the names to rebuild for the switch: every target whose terms change or
-  /// that is not resident, and the dropped weights that lost their terms.
+  /// Replace the adapter terms by target name. Returns BF16 weights to
+  /// rebuild from the checkpoint. ConvRot bases never change; only their
+  /// separate low-rank branches are replaced.
   std::vector<std::string> SetLoras(
       std::map<std::string, std::vector<LoraTerm>, std::less<>> terms);
   /// Upload every weight under `prefix` that is not resident through the
@@ -124,6 +133,8 @@ public:
   Matrix Concat(std::span<const Matrix> matrices);
   /// 32-head, 128-dim head-major copy of a row-major K or V matrix.
   Matrix HeadLayout(const Matrix& x);
+  /// Exact storage comparison, including BF16 sign bits and FP32 RoPE tables.
+  bool EqualRows(const Matrix& a, const Matrix& b, int rows);
   /// Rows [0, rows) of head-major key/value buffers (per-head stride:
   /// keys.rows).
   struct HeadKeys {
@@ -167,7 +178,7 @@ public:
   void SetCacheLimit(std::size_t bytes);
   /// Copy `source` into rows [row, row + source.rows) of `destination`.
   void CopyRows(const Matrix& destination, int row, const Matrix& source);
-  std::size_t WeightBytes() const { return weight_bytes_; }
+  std::size_t WeightBytes() const { return weight_bytes_ + adapter_bytes_; }
   hipStream_t stream() const { return stream_; }
 
 private:
@@ -180,7 +191,18 @@ private:
   std::map<std::string, Matrix, std::less<>> device_weights_;
   std::map<std::string, std::vector<LoraTerm>, std::less<>> loras_;
   std::vector<std::string_view> prefetched_groups_;
-  Matrix packed_source_, packed_input_;
+  Matrix packed_source_, packed_input_, branch_input_;
+  struct Branch {
+    Matrix down, up;
+    int rank;
+    float scale;
+  };
+  std::map<std::string, std::vector<Branch>, std::less<>> branches_;
+  std::size_t adapter_bytes_{0};
+  Matrix ConvRotBuffer(int rows, int cols);
+  Matrix ConvRotInput(const Matrix& x);
+  void ApplyBranches(const Matrix& x, Matrix& out,
+                     std::span<const Branch> terms);
   std::size_t weight_bytes_{0};
   // Pinned buffers for weight uploads; see Runtime::UploadMapped.
   std::array<void*, 2> staging_{};

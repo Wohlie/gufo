@@ -1,6 +1,7 @@
 #include "src/models/qwen_image_21/weights.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstring>
@@ -8,6 +9,7 @@
 #include <gufo/ext/mapped_prefetch.hpp>
 #include <gufo/ext/platform/mapped_file.hpp>
 #include <gufo/ext/safetensors.hpp>
+#include <gufo/ext/sha256.hpp>
 #include <limits>
 #include <set>
 #include <span>
@@ -51,6 +53,260 @@ void ArrayEqual(const json::Value& object, std::string_view key,
                                std::string(key));
   }
 }
+
+// Consume the exact Comfy component schema. Nothing is exposed under a
+// runtime name until its storage type, dimensions and sidecars are checked.
+class ComfyViews {
+  using Dtype = safetensors::Dtype;
+  using Shape = std::initializer_list<std::uint64_t>;
+  using Map = std::map<std::string, Weight, std::less<>>;
+
+public:
+  ComfyViews(const safetensors::Header& header, const void* data,
+             std::uint32_t file, const std::string& prefix, Map& weights)
+      : data_(static_cast<const char*>(data)),
+        payload_(header.payload_offset),
+        file_(file),
+        prefix_(prefix),
+        weights_(weights) {
+    for (const auto& entry : header.tensors)
+      if (!entries_.emplace(entry.name, &entry).second)
+        throw std::runtime_error("duplicate tensor " + entry.name);
+    if (prefix == "text_encoder.")
+      Text();
+    else if (prefix == "transformer.")
+      Transformer();
+    else
+      Vae();
+    if (!entries_.empty())
+      throw std::runtime_error("unexpected Comfy tensor " +
+                               entries_.begin()->second->name);
+    auto metadata = [&](std::string_view key, std::string_view value) {
+      return std::any_of(header.metadata.begin(), header.metadata.end(),
+                         [&](const auto& pair) {
+                           return pair.first == key && pair.second == value;
+                         });
+    };
+    if (!metadata("format", "pt") ||
+        (prefix == "vae." &&
+         !metadata("modelspec.architecture", "qwen_image_2.1_vae")))
+      throw std::runtime_error("invalid Comfy safetensors metadata: " + prefix);
+  }
+
+private:
+  Weight Take(const std::string& name, Dtype type, Shape shape) {
+    const auto it = entries_.find(name);
+    if (it == entries_.end())
+      throw std::runtime_error("missing Comfy tensor " + name);
+    const auto& t = *it->second;
+    entries_.erase(it);
+    if (t.dtype != type ||
+        !std::equal(t.shape.begin(), t.shape.end(), shape.begin(), shape.end()))
+      throw std::runtime_error("invalid Comfy dtype or shape: " + name);
+    Weight w;
+    w.shape.assign(t.shape.begin(), t.shape.end());
+    w.bf16 = type == Dtype::kBF16;
+    w.offset = payload_ + t.begin;
+    w.data = data_ + w.offset;
+    w.bytes = t.end - t.begin;
+    w.file = file_;
+    return w;
+  }
+
+  void Put(const std::string& name, Weight w) {
+    if (!weights_.emplace(prefix_ + name, std::move(w)).second)
+      throw std::runtime_error("duplicate tensor " + name);
+  }
+
+  void Bf16(const std::string& name, Shape shape,
+            const std::string& target = {}) {
+    Put(target.empty() ? name : target, Take(name, Dtype::kBF16, shape));
+  }
+
+  void Linear(const std::string& name, std::uint64_t rows, std::uint64_t cols,
+              const std::string& target = {}) {
+    auto w = Take(name + ".weight", Dtype::kI8, {rows, cols});
+    const auto scales = Take(name + ".weight_scale", Dtype::kF32, {rows, 1});
+    const auto key = name + ".comfy_quant";
+    const auto it = entries_.find(key);
+    if (it == entries_.end())
+      throw std::runtime_error("missing Comfy tensor " + key);
+    const auto length = it->second->end - it->second->begin;
+    if (length == 0 || length > 1024)
+      throw std::runtime_error("invalid Comfy metadata length: " + key);
+    auto meta = Take(key, Dtype::kU8, {length});
+    try {
+      const auto quant = json::parse(
+          std::string_view(static_cast<const char*>(meta.data), length));
+      if (!quant.is_object() || quant.size() != 3 ||
+          quant.member_str("format") != "int8_tensorwise")
+        throw std::runtime_error("unsupported Comfy quantization");
+      Boolean(quant, "convrot", true);
+      Equal(quant, "convrot_groupsize", 256);
+    } catch (const std::exception& e) {
+      throw std::runtime_error(key + ": " + e.what());
+    }
+    const auto* bytes = static_cast<const char*>(scales.data);
+    for (std::size_t row = 0; row < rows; ++row) {
+      float scale;
+      std::memcpy(&scale, bytes + row * sizeof(float), sizeof(float));
+      if (!std::isfinite(scale) || scale <= 0)
+        throw std::runtime_error("invalid " + name + ".weight_scale");
+    }
+    w.convrot_scales = bytes;
+    if (name.ends_with(".gate_up")) {
+      const auto base = name.substr(0, name.size() - 7);
+      w.shape[0] /= 2;
+      w.bytes /= 2;
+      Put(base + "gate_layer.weight", w);
+      w.offset += w.bytes;
+      w.data = data_ + w.offset;
+      w.convrot_scales = bytes + w.shape[0] * sizeof(float);
+      Put(base + "proj.weight", std::move(w));
+    } else {
+      Put((target.empty() ? name : target) + ".weight", std::move(w));
+    }
+  }
+
+  void Transformer() {
+    Bf16("img_in.weight", {4096, 64});
+    Bf16("proj_out.weight", {64, 4096});
+    Bf16("modulation.1.weight", {16384, 4096});
+    Bf16("norm_out.linear.weight", {4096, 4096});
+    Bf16("time_text_embed.timestep_embedder.linear_1.weight", {4096, 256});
+    Bf16("time_text_embed.timestep_embedder.linear_2.weight", {4096, 4096});
+    Bf16("txt_in.text_norm.weight", {4096});
+    Bf16("txt_in.in_layer.weight", {4096, 4096});
+    Bf16("txt_in.out_layer.weight", {4096, 4096});
+    for (int i = 0; i < 32; ++i) {
+      const auto p = "transformer_blocks." + std::to_string(i) + ".";
+      Bf16(p + "attn.norm_q.weight", {128});
+      Bf16(p + "attn.norm_k.weight", {128});
+      for (auto proj : {"to_q", "to_k", "to_v", "to_out.0"})
+        Linear(p + "attn." + proj, 4096, 4096);
+      Linear(p + "img_mlp.gate_up", 24576, 4096);
+      Linear(p + "img_mlp.out", 4096, 12288);
+    }
+  }
+
+  void Text() {
+    Linear("model.embed_tokens", 151936, 4096,
+           "model.language_model.embed_tokens");
+    Linear("lm_head", 151936, 4096);
+    Bf16("model.norm.weight", {4096}, "model.language_model.norm.weight");
+    for (int i = 0; i < 36; ++i) {
+      const auto suffix = "layers." + std::to_string(i) + ".";
+      const auto p = "model." + suffix;
+      const auto dst = "model.language_model." + suffix;
+      for (auto norm :
+           {"input_layernorm.weight", "post_attention_layernorm.weight"})
+        Bf16(p + norm, {4096}, dst + norm);
+      for (auto norm : {"self_attn.q_norm.weight", "self_attn.k_norm.weight"})
+        Bf16(p + norm, {128}, dst + norm);
+      for (auto proj : {"self_attn.q_proj", "self_attn.o_proj"})
+        Linear(p + proj, 4096, 4096, dst + proj);
+      for (auto proj : {"self_attn.k_proj", "self_attn.v_proj"})
+        Linear(p + proj, 1024, 4096, dst + proj);
+      for (auto proj : {"mlp.up_proj", "mlp.gate_proj"})
+        Linear(p + proj, 12288, 4096, dst + proj);
+      Linear(p + "mlp.down_proj", 4096, 12288, dst + "mlp.down_proj");
+    }
+    auto vision = [&](const std::string& name, Shape shape) {
+      Bf16("model.visual." + name + ".weight", shape);
+      Bf16("model.visual." + name + ".bias", {*shape.begin()});
+    };
+    Bf16("model.visual.pos_embed.weight", {2304, 1152});
+    vision("patch_embed.proj", {1152, 3, 2, 16, 16});
+    for (int i = 0; i < 27; ++i) {
+      const auto p = "blocks." + std::to_string(i) + ".";
+      vision(p + "norm1", {1152});
+      vision(p + "norm2", {1152});
+      vision(p + "attn.proj", {1152, 1152});
+      vision(p + "attn.qkv", {3456, 1152});
+      vision(p + "mlp.linear_fc1", {4304, 1152});
+      vision(p + "mlp.linear_fc2", {1152, 4304});
+    }
+    for (int i = 0; i < 4; ++i) {
+      const auto p = i == 3
+                         ? "merger."
+                         : "deepstack_merger_list." + std::to_string(i) + ".";
+      vision(p + "norm", {i == 3 ? 1152U : 4608U});
+      vision(p + "linear_fc1", {4608, 4608});
+      vision(p + "linear_fc2", {4096, 4608});
+    }
+  }
+
+  void Conv(const std::string& src, const std::string& dst, Shape shape) {
+    auto w = Take(src + ".weight", Dtype::kBF16, shape);
+    // Comfy stores spatial convolutions as Conv3d with a singleton time axis.
+    if (w.shape.size() == 5)
+      w.shape.erase(w.shape.begin() + 2);
+    Put(dst + ".weight", std::move(w));
+    Bf16(src + ".bias", {*shape.begin()}, dst + ".bias");
+  }
+
+  void Residual(const std::string& src, const std::string& dst,
+                std::uint64_t in, std::uint64_t out) {
+    Bf16(src + "residual.0.gamma", {in, 1, 1, 1}, dst + "norm1.gamma");
+    Conv(src + "residual.2", dst + "conv1", {out, in, 1, 3, 3});
+    Bf16(src + "residual.3.gamma", {out, 1, 1, 1}, dst + "norm2.gamma");
+    Conv(src + "residual.6", dst + "conv2", {out, out, 1, 3, 3});
+    if (in != out)
+      Conv(src + "shortcut", dst + "conv_shortcut", {out, in, 1, 1, 1});
+  }
+
+  void Vae() {
+    Conv("conv1", "quant_conv", {128, 128, 1, 1, 1});
+    Conv("conv2", "post_quant_conv", {64, 64, 1, 1, 1});
+    for (bool enc : {true, false}) {
+      const std::string p = enc ? "encoder." : "decoder.";
+      const std::string dir = enc ? "down" : "up";
+      const auto channels = enc ? std::array{96U, 192U, 384U, 768U, 768U}
+                                : std::array{1152U, 1152U, 576U, 288U, 144U};
+      Conv(p + "conv1", p + "conv_in",
+           {channels.front(), enc ? 4U : 64U, 1, 3, 3});
+      Bf16(p + "head.0.gamma", {channels.back(), 1, 1, 1},
+           p + "norm_out.gamma");
+      Conv(p + "head.2", p + "conv_out",
+           {enc ? 128U : 4U, channels.back(), 1, 3, 3});
+      const auto mid = enc ? channels.back() : channels.front();
+      const auto attn = p + "mid_block.attentions.0.";
+      Bf16(p + "middle.1.norm.gamma", {mid, 1, 1}, attn + "norm.gamma");
+      Conv(p + "middle.1.to_qkv", attn + "to_qkv", {3 * mid, mid, 1, 1});
+      Conv(p + "middle.1.proj", attn + "proj", {mid, mid, 1, 1});
+      Residual(p + "middle.0.", p + "mid_block.resnets.0.", mid, mid);
+      Residual(p + "middle.2.", p + "mid_block.resnets.1.", mid, mid);
+      auto in = channels.front();
+      for (std::size_t i = 0; i < channels.size(); ++i) {
+        const auto out = channels[i];
+        const auto src =
+            p + dir + "samples." + std::to_string(i) + "." + dir + "samples.";
+        const auto dst = p + dir + "_blocks." + std::to_string(i) + ".";
+        const int layers = enc ? 2 : 3;
+        for (int j = 0; j < layers; ++j) {
+          const auto layer = std::to_string(j) + ".";
+          Residual(src + layer, dst + "resnets." + layer, in, out);
+          in = out;
+        }
+        if (i == 4)
+          break;
+        const auto sample = src + std::to_string(layers) + ".";
+        const auto sampler = dst + dir + "sampler.";
+        Conv(sample + "resample.1", sampler + "resample.1", {out, out, 3, 3});
+        if (enc ? i > 0 : i < 3)
+          Conv(sample + "time_conv", sampler + "time_conv",
+               {enc ? out : 2 * out, out, 1, 1, 1});
+      }
+    }
+  }
+
+  const char* data_;
+  std::uint64_t payload_;
+  std::uint32_t file_;
+  const std::string& prefix_;
+  Map& weights_;
+  std::map<std::string_view, const safetensors::Tensor*> entries_;
+};
 
 }  // namespace
 
@@ -101,7 +357,7 @@ SamplingConfig ReadSamplingConfig(const json::Value& index,
   return result;
 }
 
-json::Value ReadJson(const std::filesystem::path& path) {
+static std::string ReadMetadata(const std::filesystem::path& path) {
   std::ifstream in(path, std::ios::binary | std::ios::ate);
   const auto size = in.tellg();
   if (!in || size <= 0 || size > (32 << 20))
@@ -111,7 +367,11 @@ json::Value ReadJson(const std::filesystem::path& path) {
   in.seekg(0);
   if (!in.read(data.data(), size))
     throw std::runtime_error("truncated Qwen-Image metadata: " + path.string());
-  return json::parse(data);
+  return data;
+}
+
+json::Value ReadJson(const std::filesystem::path& path) {
+  return json::parse(ReadMetadata(path));
 }
 
 Weights::Weights(const std::filesystem::path& root) {
@@ -172,7 +432,8 @@ Weights::Weights(const std::filesystem::path& root) {
       vc->member_str("hidden_act") != "gelu_pytorch_tanh")
     throw std::runtime_error("unsupported Qwen3-VL activation");
   Boolean(*tc, "attention_bias", false);
-  vae_config_ = ReadJson(root / "vae/config.json");
+  const auto vae_data = ReadMetadata(root / "vae/config.json");
+  vae_config_ = json::parse(vae_data);
   for (auto [key, value] : {std::pair{"z_dim", 64},
                             {"base_dim", 96},
                             {"decoder_base_dim", 144},
@@ -231,6 +492,22 @@ Weights::Weights(const std::filesystem::path& root) {
       if (!value.is_number() || value.as_double() != 0.5)
         throw std::runtime_error("unsupported vision normalization");
   }
+  if (index.find("gufo_weights")) {
+    if (index.member_str("gufo_weights") != "comfy_convrot" ||
+        sampling_.IsTurbo())
+      throw std::runtime_error("expected Comfy ConvRot Qwen-Image-2.1 Base");
+    Load(root / "text_encoder/model.safetensors", "text_encoder.", true);
+    Load(root / "transformer/diffusion_pytorch_model.safetensors",
+         "transformer.", true);
+    Load(root / "vae/diffusion_pytorch_model.safetensors", "vae.", true);
+    if (crypto::Sha256Hex(
+            {reinterpret_cast<const std::uint8_t*>(vae_data.data()),
+             vae_data.size()}) !=
+        "9785d527b278cb8b210e9f48a8028d92a4190968ce7e24c8fc85d9d1b82f6ba2")
+      throw std::runtime_error("invalid Comfy vae/config.json");
+    comfy_ = true;
+    return;
+  }
   for (const auto& [component, filename] :
        {std::pair{"text_encoder", "model.safetensors"},
         {"transformer", "diffusion_pytorch_model.safetensors"}}) {
@@ -263,8 +540,8 @@ Weights::Weights(const std::filesystem::path& root) {
   Load(root / "vae/diffusion_pytorch_model.safetensors", "vae.");
 }
 
-void Weights::Load(const std::filesystem::path& path,
-                   const std::string& prefix) {
+void Weights::Load(const std::filesystem::path& path, const std::string& prefix,
+                   bool comfy) {
   std::string open_error;
   auto mapped = std::make_shared<platform::ReadOnlyMappedFile>(
       platform::ReadOnlyMappedFile::Open(path, &open_error));
@@ -283,6 +560,21 @@ void Weights::Load(const std::filesystem::path& path,
   } catch (const safetensors::Error& error) {
     throw std::runtime_error(path.string() + ": " + error.what());
   }
+  const auto file_index = static_cast<std::uint32_t>(files_.size());
+  mappings_.push_back(std::move(mapped));
+  regions_.emplace_back(static_cast<const std::byte*>(data), size);
+  files_.push_back({.data = data,
+                    .size = size,
+                    .file_descriptor = file,
+                    .source_path = path});
+  if (comfy) {
+    try {
+      ComfyViews(header, data, file_index, prefix, weights_);
+    } catch (const std::exception& e) {
+      throw std::runtime_error(prefix + " " + e.what());
+    }
+    return;
+  }
   for (const auto& entry : header.tensors) {
     const auto& name = entry.name;
     if (entry.dtype != safetensors::Dtype::kBF16 &&
@@ -300,16 +592,10 @@ void Weights::Load(const std::filesystem::path& path,
     weight.offset = header.payload_offset + entry.begin;
     weight.data = static_cast<const char*>(data) + weight.offset;
     weight.bytes = entry.end - entry.begin;
-    weight.file = static_cast<std::uint32_t>(files_.size());
+    weight.file = file_index;
     if (!weights_.emplace(prefix + name, std::move(weight)).second)
       throw std::runtime_error("duplicate tensor " + name);
   }
-  mappings_.push_back(std::move(mapped));
-  regions_.emplace_back(static_cast<const std::byte*>(data), size);
-  files_.push_back({.data = data,
-                    .size = size,
-                    .file_descriptor = file,
-                    .source_path = path});
 }
 
 void Weights::Prefetch(std::string_view prefix) const {

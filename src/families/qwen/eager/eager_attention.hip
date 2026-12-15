@@ -86,7 +86,7 @@ __device__ __forceinline__ void FusedAttentionBody(
     const std::uint16_t* values, hip_bfloat16* output, int heads, int rows,
     int count, int query_start, int query_count, const int* limits,
     const KeySegments& segments) {
-  __shared__ float p[32][129], v[16][129], stats[128][3];
+  __shared__ float p[32][129], v[16][128], stats[128][3];
   __shared__ int last_key;
   const int tid = threadIdx.x, lane = tid % 32, wave = tid / 32;
   const int col = blockIdx.x * 128, head = blockIdx.y;
@@ -97,15 +97,20 @@ __device__ __forceinline__ void FusedAttentionBody(
   if constexpr (Segmented) {
     segs = ForHead(segments, kv_head);
   } else {
-    keys += static_cast<std::size_t>(kv_head) * count * 128;
-    values += static_cast<std::size_t>(kv_head) * count * 128;
+    const auto offset = static_cast<std::size_t>(kv_head) * count * 128;
+    keys += offset;
+    values += offset;
   }
-  // Segmented: stage value rows [first, first + 32) (first is uniform).
-  const auto stage = [&](int first, int z) -> unsigned short {
-    const int i = tid + z * 256;
-    return first + i / 128 < count
-               ? SegmentRow<true>(segs, first + i / 128)[i % 128]
-               : 0;
+  // A 128-channel row belongs to exactly one segment. Each lane loads a
+  // contiguous, aligned 16-byte vector, even at unaligned segment ends.
+  using V8 = unsigned short __attribute__((ext_vector_type(8)));
+  const auto stage = [&](int first, int half) -> V8 {
+    const int row = first + half * 16 + tid / 16;
+    if (row >= count)
+      return {};
+    const auto* ptr = Segmented ? SegmentRow<true>(segs, row)
+                                : values + std::size_t(row) * 128;
+    return *reinterpret_cast<const V8*>(ptr + (tid % 16) * 8);
   };
   if (tid < 128) {
     stats[tid][0] = -INFINITY;
@@ -131,29 +136,7 @@ __device__ __forceinline__ void FusedAttentionBody(
   float accum[8][8]{};
   const int visible = Masked ? last_key : count;
   // Keep the next tile in registers while QK, softmax and FP32 PV execute.
-  unsigned short prefetch_v[16];
-  if constexpr (Segmented) {
-    if (const auto* rows = BlockRows<true>(segs, 0)) {
-#pragma unroll
-      for (int z = 0; z < 16; ++z) {
-        const int i = tid + z * 256;
-        prefetch_v[z] = i / 128 < count ? rows[i] : 0;
-      }
-    } else {
-#pragma unroll
-      for (int z = 0; z < 16; ++z)
-        prefetch_v[z] = stage(0, z);
-    }
-  } else {
-#pragma unroll
-    for (int z = 0; z < 16; ++z) {
-      const int i = tid + z * 256;
-      prefetch_v[z] =
-          i / 128 < count
-              ? values[static_cast<std::size_t>(i / 128) * 128 + i % 128]
-              : 0;
-    }
-  }
+  V8 prefetch_v[2]{stage(0, 0), stage(0, 1)};
   for (int base = 0; base < visible; base += 32) {
     for (int qoff = 0; qoff < 128; qoff += 64) {
       Accumulator dot{};
@@ -220,50 +203,25 @@ __device__ __forceinline__ void FusedAttentionBody(
         stats[q][2] = correction;
       }
     }
-    unsigned short current_v[16];
-#pragma unroll
-    for (int z = 0; z < 16; z++)
-      current_v[z] = prefetch_v[z];
-    if constexpr (Segmented) {
-      if (const auto* rows = BlockRows<true>(segs, base + 32)) {
-#pragma unroll
-        for (int z = 0; z < 16; ++z) {
-          const int i = tid + z * 256;
-          prefetch_v[z] = base + 32 + i / 128 < count ? rows[i] : 0;
-        }
-      } else {
-#pragma unroll
-        for (int z = 0; z < 16; ++z)
-          prefetch_v[z] = stage(base + 32, z);
-      }
-    } else {
-#pragma unroll
-      for (int z = 0; z < 16; ++z) {
-        const int i = tid + z * 256;
-        prefetch_v[z] =
-            base + 32 + i / 128 < count
-                ? values[std::size_t(base + 32 + i / 128) * 128 + i % 128]
-                : 0;
-      }
-    }
-    __syncthreads();
-#pragma unroll
-    for (int y = 0; y < 8; y++)
-#pragma unroll
-      for (int x = 0; x < 8; x++)
-        accum[y][x] *= stats[tid / 16 + y * 16][2];
-    // Unroll so that each current_v index is a constant. With a runtime
-    // index, clang 23 selects each value with a chain of compares.
+    V8 current_v[2]{prefetch_v[0], prefetch_v[1]};
+    prefetch_v[0] = stage(base + 32, 0);
+    prefetch_v[1] = stage(base + 32, 1);
 #pragma unroll
     for (int half = 0; half < 2; half++) {
 #pragma unroll
-      for (int z = 0; z < 8; z++) {
-        const int i = tid + z * 256;
-        v[i / 128][i % 128] =
-            __uint_as_float(unsigned(current_v[half * 8 + z]) << 16);
-      }
+      for (int z = 0; z < 8; z++)
+        v[tid / 16][tid % 16 * 8 + z] =
+            __uint_as_float(unsigned(current_v[half][z]) << 16);
+      // The first staging barrier also publishes this tile's softmax stats.
       __syncthreads();
-#pragma unroll 2
+      if (half == 0) {
+#pragma unroll
+        for (int y = 0; y < 8; y++)
+#pragma unroll
+          for (int x = 0; x < 8; x++)
+            accum[y][x] *= stats[tid / 16 + y * 16][2];
+      }
+#pragma unroll 1
       for (int k = 0; k < 16; k++)
 #pragma unroll
         for (int y = 0; y < 8; y++) {
@@ -275,7 +233,6 @@ __device__ __forceinline__ void FusedAttentionBody(
         }
       __syncthreads();
     }
-    __syncthreads();
   }
 #pragma unroll
   for (int y = 0; y < 8; ++y)
@@ -320,21 +277,22 @@ void FusedAttention128(const std::uint16_t* queries, const std::uint16_t* keys,
                        int kv_group) {
   const dim3 grid((query_count + 127) / 128, heads);
   auto* out = reinterpret_cast<hip_bfloat16*>(output);
-  const auto launch = [&]<bool Masked, int Group>() {
-    FusedAttention<Masked, Group>
-        <<<grid, 256, 0, stream>>>(queries, keys, values, out, heads, rows,
-                                   count, query_start, query_count, limits);
-  };
-  if (kv_group == 2) {
+  const auto launch = [&]<int Group>() {
     if (limits)
-      launch.template operator()<true, 2>();
+      FusedAttention<true, Group><<<grid, 256, 0, stream>>>(
+          queries, keys, values, out, heads, rows, count, query_start,
+          query_count, limits);
     else
-      launch.template operator()<false, 2>();
-  } else if (limits) {
-    launch.template operator()<true, 1>();
-  } else {
-    launch.template operator()<false, 1>();
-  }
+      FusedAttention<false, Group><<<grid, 256, 0, stream>>>(
+          queries, keys, values, out, heads, rows, count, query_start,
+          query_count, nullptr);
+  };
+  if (kv_group == 4)
+    launch.operator()<4>();
+  else if (kv_group == 2)
+    launch.operator()<2>();
+  else
+    launch.operator()<1>();
 }
 
 void FusedAttention128Segmented(const std::uint16_t* queries,

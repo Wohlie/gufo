@@ -8,13 +8,18 @@
 #include <cmath>
 #include <cstdint>
 #include <iostream>
+#include <map>
 #include <memory>
+#include <new>
 #include <random>
 #include <stdexcept>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 #include "src/models/qwen_image_21/hip/bf16.hpp"
+#include "src/models/qwen_image_21/hip/convrot.hpp"
+#include "src/models/qwen_image_21/hip/figure_cache.hpp"
 #include "src/models/qwen_image_21/hip/runtime.hpp"
 
 namespace {
@@ -400,6 +405,78 @@ void Fused(bool masked) {
   }
 }
 
+void GroupedAttention(int kv) {
+  constexpr int heads = 32, dim = 128, prefix = 384;
+  const int group = heads / kv;
+  std::mt19937 rng(71);
+  for (int keys : {512, 531}) {
+    const int rows = keys - prefix;
+    std::vector<std::uint16_t> input(keys * heads * dim);
+    Device<std::uint16_t> source(input.size()), q(input.size()),
+        k(keys * kv * dim), v(keys * kv * dim), expanded_k(input.size()),
+        expanded_v(input.size()), out(input.size());
+    const auto upload = [&](int count) {
+      for (int i = 0; i < count; ++i)
+        input[i] = Bf16(float(int(rng() % 20001) - 10000) / 10000);
+      image::Check(hipMemcpy(source.data, input.data(), count * 2,
+                             hipMemcpyHostToDevice));
+    };
+    for (auto [compact, expanded] :
+         {std::pair{k.data, expanded_k.data}, {v.data, expanded_v.data}}) {
+      upload(keys * kv * dim);
+      image::ReorderHeads(source.data, compact, keys, kv, kv, dim, false,
+                          nullptr);
+      image::ReorderHeads(source.data, expanded, keys, heads, kv, dim, false,
+                          nullptr);
+    }
+    upload(keys * heads * dim);
+    image::ReorderHeads(source.data, q.data, keys, heads, heads, dim, false,
+                        nullptr);
+    std::vector<int> limits(keys);
+    for (int i = 0; i < keys; ++i)
+      limits[i] = i + 1;
+    Device<int> mask(keys);
+    image::Check(hipMemcpy(mask.data, limits.data(), keys * sizeof(int),
+                           hipMemcpyHostToDevice));
+    image::FusedAttention128(q.data, expanded_k.data, expanded_v.data, out.data,
+                             heads, keys, keys, 0, nullptr, keys, mask.data);
+    std::vector<std::uint16_t> expected(input.size()), actual(input.size());
+    image::Check(hipMemcpy(expected.data(), out.data, expected.size() * 2,
+                           hipMemcpyDeviceToHost));
+    // Split the same queries at a nonzero offset, including a partial tile.
+    image::Check(hipMemset(out.data, 0xff, actual.size() * 2));
+    image::FusedAttention128(q.data, k.data, v.data, out.data, heads, keys,
+                             keys, 0, nullptr, prefix, mask.data, group);
+    image::FusedAttention128(q.data, k.data, v.data, out.data, heads, keys,
+                             keys, prefix, nullptr, rows, mask.data, group);
+    image::Check(hipMemcpy(actual.data(), out.data, actual.size() * 2,
+                           hipMemcpyDeviceToHost));
+    assert(actual == expected);
+    // A cached prefix shortens the Q stride but not the absolute key limits.
+    image::ReorderHeads(source.data + prefix * heads * dim, q.data, rows,
+                        heads, heads, dim, false, nullptr);
+    image::FusedAttention128(q.data, k.data, v.data, out.data, heads, rows,
+                             keys, 0, nullptr, rows, mask.data + prefix, group);
+    actual.resize(rows * heads * dim);
+    image::Check(hipMemcpy(actual.data(), out.data, actual.size() * 2,
+                           hipMemcpyDeviceToHost));
+    assert(std::equal(actual.begin(), actual.end(),
+                      expected.begin() + prefix * heads * dim));
+    // A fully visible suffix takes the unmasked specialization.
+    image::FusedAttention128(q.data, expanded_k.data, expanded_v.data, out.data,
+                             heads, rows, keys, 0, nullptr, rows);
+    expected.resize(actual.size());
+    image::Check(hipMemcpy(expected.data(), out.data, expected.size() * 2,
+                           hipMemcpyDeviceToHost));
+    image::Check(hipMemset(out.data, 0xff, actual.size() * 2));
+    image::FusedAttention128(q.data, k.data, v.data, out.data, heads, rows,
+                             keys, 0, nullptr, rows, nullptr, group);
+    image::Check(hipMemcpy(actual.data(), out.data, actual.size() * 2,
+                           hipMemcpyDeviceToHost));
+    assert(actual == expected);
+  }
+}
+
 void PackedLayout() {
   for (int rows : {1, 15, 16, 17, 129})
     for (int cols : {16, 48, 64, 128, 1296, 4096}) {
@@ -657,6 +734,307 @@ void ConvolutionLayout() {
   }
 }
 
+void ConvRot() {
+  // Signed inputs include -128. Keep sums within the exactly representable
+  // BF16 integer range to expose even a one-unit accumulation error.
+  constexpr int k = 4096, n = 128;
+  std::vector<std::int8_t> weights(n * k);
+  std::vector<float> scales(n, 1);
+  for (int j = 0; j < n; j++)
+    for (int t = 0; t < k; t++)
+      weights[j * k + t] =
+          static_cast<std::int8_t>((t * 7 + j * 3) % 256 - 128);
+  Device<std::int8_t> w(n * k), packed(n * k);
+  Device<float> ws(n);
+  image::Check(
+      hipMemcpy(w.data, weights.data(), weights.size(), hipMemcpyHostToDevice));
+  image::Check(hipMemcpy(ws.data, scales.data(), n * 4, hipMemcpyHostToDevice));
+  image::PackConvRot(w.data, packed.data, n, k, nullptr);
+  for (int m : {1, 8, 33, 257}) {
+    std::vector<std::int8_t> codes(m * k);
+    std::vector<float> xs(m, 1);
+    Device<std::int8_t> q(m * k);
+    Device<float> s(m);
+    Device<std::uint16_t> y(m * n);
+    for (int r = 0; r < m; r++) {
+      const int t = (r * 17 + 37) % k;
+      codes[(t / 16 * m + r) * 16 + t % 16] = r % 2 ? 1 : -1;
+    }
+    image::Check(
+        hipMemcpy(q.data, codes.data(), codes.size(), hipMemcpyHostToDevice));
+    image::Check(hipMemcpy(s.data, xs.data(), m * 4, hipMemcpyHostToDevice));
+    image::ProjectConvRot(packed.data, ws.data, q.data, s.data, y.data, m, n, k,
+                          nullptr);
+    std::vector<std::uint16_t> result(m * n);
+    image::Check(
+        hipMemcpy(result.data(), y.data, m * n * 2, hipMemcpyDeviceToHost));
+    for (int r = 0; r < m; r++)
+      for (int c = 0; c < n; c++)
+        assert(Float(result[r * n + c]) ==
+               (r % 2 ? 1 : -1) * weights[c * k + (r * 17 + 37) % k]);
+  }
+}
+
+void FigureEviction() {
+  using Key = image::ReferenceKey;
+  const Key style{1024, 1024, "style"}, a{1024, 1024, "a"}, b{1024, 1024, "b"};
+  const image::ReferenceList first{style, a, a}, second{style, a, b};
+  assert(image::CommonImages(first, second) == 2);
+  assert(image::CommonImages(first, {style, a}) == 2);
+  assert(image::CommonImages(first, {a, style, a}) == 0);
+  assert(image::CommonImages(first, {{512, 2048, "style"}}) == 0);
+
+  image::FigureLru<Key, image::ReferenceFeature, 1> cache;
+  auto insert = [&](const Key& k, std::size_t mib) {
+    auto entry = std::make_shared<image::ReferenceFeature>();
+    entry->projected.allocation_bytes = mib << 20;
+    cache.Put(k, entry);
+  };
+  insert(style, 512);
+  insert(a, 512);
+  const auto pinned = cache.Find(style);
+  insert(b, 256);
+  assert(pinned && cache.Find(style) == pinned && !cache.Find(a));
+  assert(cache.Bytes() == 768ULL << 20);
+  insert(style, 1025);
+  assert(cache.Find(style) == pinned);
+  insert(style, 256);
+  assert(cache.Bytes() == 512ULL << 20 && cache.Find(style) != pinned);
+  cache.Trim(256ULL << 20);
+  assert(cache.Find(style) && !cache.Find(b));
+  cache.Trim(0);
+  assert(!cache.Find(style) && pinned->Bytes() == 512ULL << 20);
+}
+
+void CachePressure() {
+  constexpr std::uint64_t mib = 1ULL << 20;
+  // Simulate an external allocation between steps without exhausting the GPU.
+  struct Pool {
+    std::size_t cached{};
+    std::size_t CachedBytes() const { return cached; }
+    void Trim() { cached = 0; }
+  } pool;
+  image::EditCache cache;
+  const image::FigureKey first{{{32, 32, "a"}}, 128, 128, 2, {}};
+  auto second = first;
+  second.images.front().digest = "b";
+  const auto insert = [&](const auto& key) {
+    auto entry = std::make_shared<image::Figure>();
+    entry->primary.context.prefix.allocation_bytes = 256 * mib;
+    cache.figures.Put(key, entry);
+  };
+  insert(first);
+  insert(second);
+  auto pinned = cache.figures.Find(second);
+  std::weak_ptr<image::Figure> unused = cache.figures.Find(first);
+  cache.figures.Find(second);
+  std::uint64_t free = 900 * mib;
+  const auto query = [&] {
+    image::DeviceMemory memory;
+    memory.hip_valid = true;
+    memory.hip_free = free + (unused.expired() ? 256 * mib : 0) - pool.cached;
+    memory.host_available = 32ULL << 30;
+    return memory;
+  };
+  bool eligible = true;
+  image::ReferenceFeatures pending;
+  assert(cache.StepMemory(pool, pending, eligible, query).hip_free == free);
+  free = 300 * mib;
+  assert(cache.StepMemory(pool, pending, eligible, query).hip_free == 556 * mib);
+  assert(eligible);
+  assert(!cache.figures.Find(first) && cache.figures.Find(second) == pinned);
+  free = 0;
+  assert(cache.StepMemory(pool, pending, eligible, query).hip_free <
+         image::kMinimumFreeBytes);
+  assert(!cache.Bytes() && pinned->Bytes() == 256 * mib);
+
+  // HIP has room, but shared RAM is below the host reserve plus 512 MiB.
+  // Evicting the LRU alone cannot release handles held for publication.
+  eligible = true;
+  cache.Load(first.images, pending);
+  std::weak_ptr<image::EncoderPrefix> encoder = pending.capture;
+  std::weak_ptr<image::ReferenceFeature> slot = pending.slots.front();
+  auto host_pressure = [&] {
+    auto memory = query();
+    memory.hip_free = 16ULL << 30;
+    memory.host_available = image::kHostReserveBytes + 300 * mib +
+                            (encoder.expired() && slot.expired() ? 256 * mib : 0);
+    return memory;
+  };
+  const auto after = cache.StepMemory(pool, pending, eligible, host_pressure);
+  assert(!eligible && encoder.expired() && slot.expired());
+  assert(image::EditAvailable(after) == 556 * mib && pinned->Bytes() == 256 * mib);
+
+  // The decoder may refill the scratch pool even on an exact hit.
+  insert(first);
+  unused = cache.figures.Find(first);
+  free = 12ULL << 30;
+  pool.cached = 2ULL << 30;
+  assert(!cache.CanPublish(pool, true, query));
+  assert(!pool.cached && !unused.expired());
+  free -= 128 * mib;
+  assert(!cache.CanPublish(pool, true, query));
+  assert(unused.expired());
+  assert(cache.CanPublish(pool, false, query));
+}
+
+void CachePublication() {
+  image::EditCache cache;
+  const image::FigureKey key{{{32, 32, "a"}}, 128, 128, 2, {}};
+  const auto& slot = key.images.front();
+  image::ReferenceFeatures features;
+  assert(!cache.Load(key.images, features));
+  features.slots.front()->projected.allocation_bytes = 512;
+  features.capture->hidden.allocation_bytes = 256;
+  auto context = [] {
+    image::DiffusionContext value;
+    value.prefix.allocation_bytes = 1024;
+    return value;
+  };
+  const auto fail = [] { throw std::bad_alloc(); };
+  try {
+    cache.Publish(key, features, "primary", {}, context(), fail);
+    assert(false);
+  } catch (const std::bad_alloc&) {
+    assert(!cache.inputs.Find(slot) && !cache.encoders.Find(key.images) &&
+           !cache.figures.Find(key));
+  }
+  cache.Publish(key, features, "primary", {}, context(), [] {});
+  auto figure = cache.figures.Find(key);
+  assert(figure && cache.Bytes() == 1792);
+  auto tail = context();
+  tail.base = figure->Find("primary");
+  assert(tail.base);
+  try {
+    cache.Publish(key, features, "alternate", figure, tail, fail);
+    assert(false);
+  } catch (const std::bad_alloc&) {
+    assert(cache.figures.Find(key) == figure && !figure->Find("alternate"));
+    assert(cache.Bytes() == 1792);
+  }
+  cache.Publish(key, features, "alternate", figure, tail, [] {});
+  assert(cache.figures.Find(key)->Find("alternate")->base == tail.base);
+  assert(cache.Bytes() == 2816);
+  for (int i = 0; i < 8; ++i)
+    cache.Publish(key, features, std::to_string(i), figure, tail, [] {});
+  assert(!figure->Find("alternate") && figure->Find("0")->base == tail.base);
+  cache.Publish(key, features, "last", figure, tail, [] {});
+  assert(figure->Find("0") && !figure->Find("1"));
+  assert(figure->Find("primary") == tail.base && cache.Bytes() == 9984);
+  cache.Report([](auto, auto, auto) { throw std::bad_alloc(); });
+  assert(cache.figures.Find(key) == figure && figure->Find("last"));
+}
+
+void Lightning(const char* root, const char* path) {
+  namespace qi = gufo::models::qwen_image_21;
+  qi::Weights weights(root);
+  qi::LoraAdapter adapter(path, [&](std::string_view key) {
+    return weights.Contains(key) ? weights.Get(key).shape : std::vector<int>{};
+  });
+  assert(adapter.patches().size() == 128);
+  image::Runtime rt(weights);
+  // A slice pins the entire reused pool block, not just its visible rows.
+  {
+    auto block = rt.New(12, 128);
+    const auto bytes = block.bytes();
+    block = {};
+    auto smaller = rt.New(8, 128);
+    assert(smaller.allocation_bytes == bytes);
+    auto view = smaller.Slice(3, 2).Reshape(1, 256);
+    assert(view.allocation_bytes == bytes);
+  }
+  // A changed row at the end of the image can affect rows in the first
+  // chunk. Text after the image must not invalidate an identical prefix.
+  {
+    std::vector<float> rows(4098 * 4);
+    const auto original = rt.Upload(rows, 4098, 4);
+    rows[4097 * 4] = 1;
+    const auto text_change = rt.Upload(rows, 4098, 4);
+    assert(rt.EqualRows(original, text_change, 4097));
+    rows[4097 * 4 - 1] = -0.0F;
+    const auto image_change = rt.Upload(rows, 4098, 4);
+    assert(rt.EqualRows(original, image_change, 4096));
+    assert(!rt.EqualRows(original, image_change, 4097));
+  }
+  std::vector<float> values(4096);
+  for (int i = 0; i < 4096; i++)
+    values[i] = float(i % 37 - 18) / 16;
+  const auto x = rt.Upload(values, 1, 4096);
+  using Outputs = std::map<std::string, std::vector<float>>;
+  const auto run = [&](float strength) {
+    std::map<std::string, std::vector<qi::LoraTerm>, std::less<>> terms;
+    if (strength)
+      for (const auto& p : adapter.patches())
+        terms[p.target].push_back({&p, strength});
+    auto rebuild = rt.SetLoras(std::move(terms));
+    assert(rebuild.empty());
+    Outputs outputs;
+    for (const auto& p : adapter.patches()) {
+      auto y = rt.Linear(x, p.target.substr(0, p.target.size() - 7));
+      outputs.emplace(p.target, rt.Download(y));
+    }
+    assert(outputs.size() == 128);
+    return outputs;
+  };
+  const auto base = run(0);
+  const auto bytes = rt.WeightBytes();
+  const auto& sample = *adapter.patches().begin();
+  try {
+    rt.Download(rt.Weight(sample.target));
+    assert(false && "INT8 matrix was read as BF16");
+  } catch (const std::invalid_argument& error) {
+    assert(std::string_view(error.what()).find("ConvRot") !=
+           std::string_view::npos);
+  }
+  auto partial = sample;
+  partial.base_row = 1;
+  try {
+    image::ValidateAdapter(weights.Get(sample.target), partial);
+    assert(false && "partial ConvRot patch was accepted");
+  } catch (const std::invalid_argument& error) {
+    assert(std::string_view(error.what()).find(sample.target) !=
+           std::string_view::npos);
+  }
+  rt.SetLoras({{sample.target, {{&sample, 0.5F}, {&sample, -0.5F}}}});
+  const auto cancelled = rt.Download(
+      rt.Linear(x, sample.target.substr(0, sample.target.size() - 7)));
+  double squared = 0, magnitude = 0;
+  for (int i = 0; i < 4096; ++i) {
+    const double original = base.at(sample.target)[i];
+    squared += std::pow(original - cancelled[i], 2);
+    magnitude += original * original;
+  }
+  assert(std::sqrt(squared / magnitude) < 0.01);
+  for (float strength : {0.5F, 1.F}) {
+    auto output = run(strength);
+    assert(output != base && run(strength) == output);
+    double diff = 0, norm = 0;
+    for (const auto& p : adapter.patches()) {
+      assert(p.rank == 16 && p.rows == 4096 && p.cols == 4096 && p.scale == 1);
+      const auto a = qi::LoraFloats(p.down, 0, 16 * 4096);
+      const auto b = qi::LoraFloats(p.up, 0, 16 * 4096);
+      double hidden[16]{};
+      for (int j = 0; j < 16; j++)
+        for (int i = 0; i < 4096; i++)
+          hidden[j] += double(a[j * 4096 + i]) * values[i];
+      const auto& original = base.at(p.target);
+      const auto& actual = output.at(p.target);
+      for (int r = 0; r < 4096; r++) {
+        double delta = 0;
+        for (int j = 0; j < 16; j++)
+          delta += hidden[j] * b[r * 16 + j];
+        const double ref = Float(Bf16(float(original[r] + strength * delta)));
+        diff += (ref - actual[r]) * (ref - actual[r]);
+        norm += ref * ref;
+      }
+    }
+    std::cout << "Lightning 128 targets scale=" << strength
+              << " rel=" << std::sqrt(diff / norm) << '\n';
+    assert(std::sqrt(diff / norm) < 0.01);
+  }
+  assert(run(0) == base && rt.WeightBytes() == bytes);
+}
+
 void LoraMerge() {
   hipblasHandle_t blas{};
   if (hipblasCreate(&blas) != HIPBLAS_STATUS_SUCCESS)
@@ -687,16 +1065,16 @@ void LoraMerge() {
     }
     Device<float> w(count), delta(count), u(up.size()), d(down.size()),
         m(magnitude.size());
-    image::Check(hipMemcpy(u.data, up.data(), up.size() * 4,
-                           hipMemcpyHostToDevice));
-    image::Check(hipMemcpy(d.data, down.data(), down.size() * 4,
-                           hipMemcpyHostToDevice));
+    image::Check(
+        hipMemcpy(u.data, up.data(), up.size() * 4, hipMemcpyHostToDevice));
+    image::Check(
+        hipMemcpy(d.data, down.data(), down.size() * 4, hipMemcpyHostToDevice));
     image::Check(hipMemcpy(m.data, magnitude.data(), magnitude.size() * 4,
                            hipMemcpyHostToDevice));
     constexpr float kScale = 0.37F;
     const auto run = [&](float strength, bool dora) {
-      image::Check(hipMemcpy(w.data, weight.data(), count * 4,
-                             hipMemcpyHostToDevice));
+      image::Check(
+          hipMemcpy(w.data, weight.data(), count * 4, hipMemcpyHostToDevice));
       if (dora) {
         image::Check(hipMemset(delta.data, 0, count * 4));
         image::LoraLowRank(blas, delta.data, u.data, d.data, rows, cols, rank,
@@ -743,16 +1121,24 @@ void LoraMerge() {
 }
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
   int devices = 0;
   image::Check(hipGetDeviceCount(&devices));
   if (!devices)
     return 77;
+  FigureEviction();
+  CachePressure();
+  CachePublication();
+  ConvRot();
+  if (argc == 3)
+    Lightning(argv[1], argv[2]);
   Conversion();
   Normalization();
   Layout();
   Fused(false);
   Fused(true);
+  GroupedAttention(8);
+  GroupedAttention(16);
   PackedLayout();
   Dense();
   Convolution();
